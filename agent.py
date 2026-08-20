@@ -50,8 +50,10 @@ import json
 import logging
 import os
 import sys
+import threading
+import time
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from decimal import Decimal
 from enum import Enum
 from pathlib import Path
@@ -62,6 +64,7 @@ from models import (
     DeclineType,
     FailedTransaction,
     LLMAction,
+    LLMConfidence,
     LLMRecoveryProposal,
     RecoveryAction,
     RecoveryDecision,
@@ -79,6 +82,7 @@ __all__ = [
     "PolicyVerdict",
     "PolicyEngine",
     "DecisionClient",
+    "ProposalEnvelope",
     "AnthropicDecisionClient",
     "StubDecisionClient",
     "LLMDecisionError",
@@ -226,6 +230,22 @@ class PolicyEngine:
             else (_rule_hard_decline(), _rule_contact_fatigue(), _rule_high_value_aged())
         )
 
+    def snapshot(self) -> dict[str, object]:
+        """The engine's configuration at decision time, for the audit record.
+
+        An audit trail that cannot say which thresholds were in force when a
+        decision was made cannot answer the only question that matters during
+        a review a year later.
+        """
+        return {
+            "rules_in_order": [rule.name for rule in self.rules],
+            "thresholds": {
+                "max_contact_attempts": self.thresholds.max_contact_attempts,
+                "aging_days": self.thresholds.aging_days,
+                "high_value_ltv": str(self.thresholds.high_value_ltv),
+            },
+        }
+
     def evaluate(self, transaction: FailedTransaction) -> PolicyVerdict:
         """Return the first firing rule's decision, or an unhandled verdict."""
         for rule in self.rules:
@@ -273,7 +293,13 @@ account is worth patience, while a large charge on a thin account is not worth \
 discounting. Each prior contact attempt raises the cost of another touch.
 
 Give a rationale of one or two sentences that cites the specific signals you \
-used. Write it for a finance reviewer reading an audit log, not for the customer.\
+used. Write it for a finance reviewer reading an audit log, not for the customer.
+
+Also report your confidence. Be calibrated rather than reassuring: say "high" only \
+when the signals point one way with no material counter-argument, "medium" when \
+another action is genuinely defensible, and "low" when the signals are thin or \
+conflict. A "low" row is a request for a human to look, and reporting it honestly \
+is more useful than appearing certain.\
 """
 
 
@@ -301,10 +327,29 @@ class LLMDecisionError(RuntimeError):
     """Raised when the discretionary tier cannot produce a usable proposal."""
 
 
+@dataclass(frozen=True)
+class ProposalEnvelope:
+    """A proposal plus everything an auditor needs to reconstruct the call.
+
+    The envelope exists because ``raw_json`` -- the exact text the model
+    emitted -- is destroyed by parsing, and a financial audit trail has to
+    retain the original artefact, not only our interpretation of it. Returning
+    it (rather than stashing it on the client) also keeps the client safe to
+    share across threads.
+    """
+
+    proposal: LLMRecoveryProposal
+    raw_json: Optional[str] = None
+    model: Optional[str] = None
+    usage: Optional[dict] = None
+    latency_ms: Optional[float] = None
+    request_id: Optional[str] = None
+
+
 class DecisionClient(Protocol):
     """Anything that can propose an action for a guardrail-cleared transaction."""
 
-    def propose(self, transaction: FailedTransaction) -> LLMRecoveryProposal: ...
+    def propose(self, transaction: FailedTransaction) -> ProposalEnvelope: ...
 
 
 class AnthropicDecisionClient:
@@ -339,12 +384,13 @@ class AnthropicDecisionClient:
         self._max_tokens = max_tokens
         self._effort = effort
 
-    def propose(self, transaction: FailedTransaction) -> LLMRecoveryProposal:
+    def propose(self, transaction: FailedTransaction) -> ProposalEnvelope:
         try:
             import anthropic
         except ImportError as exc:  # pragma: no cover - environment issue
             raise LLMDecisionError("the 'anthropic' package is not installed") from exc
 
+        started = time.perf_counter()
         try:
             response = self._client.messages.parse(
                 model=self._model,
@@ -367,6 +413,8 @@ class AnthropicDecisionClient:
         except anthropic.APIConnectionError as exc:
             raise LLMDecisionError(f"connection error: {exc}") from exc
 
+        latency_ms = (time.perf_counter() - started) * 1000
+
         if response.stop_reason == "refusal":
             raise LLMDecisionError("model refused to answer this transaction")
         proposal = response.parsed_output
@@ -374,7 +422,27 @@ class AnthropicDecisionClient:
             raise LLMDecisionError(
                 f"model returned no parseable output (stop_reason={response.stop_reason})"
             )
-        return proposal
+
+        # The exact bytes the model produced, kept verbatim for the audit log.
+        # Skip thinking blocks; the JSON lives in the first text block.
+        raw_json = next(
+            (b.text for b in response.content if getattr(b, "type", None) == "text"), None
+        )
+        usage = None
+        if getattr(response, "usage", None) is not None:
+            try:
+                usage = response.usage.model_dump(mode="json", exclude_none=True)
+            except AttributeError:  # pragma: no cover - non-pydantic stand-in
+                usage = None
+
+        return ProposalEnvelope(
+            proposal=proposal,
+            raw_json=raw_json,
+            model=getattr(response, "model", self._model),
+            usage=usage,
+            latency_ms=latency_ms,
+            request_id=getattr(response, "_request_id", None),
+        )
 
 
 class StubDecisionClient:
@@ -386,11 +454,25 @@ class StubDecisionClient:
     to exercise every branch.
     """
 
-    def propose(self, transaction: FailedTransaction) -> LLMRecoveryProposal:
+    MODEL_ID = "stub://deterministic"
+
+    def propose(self, transaction: FailedTransaction) -> ProposalEnvelope:
+        started = time.perf_counter()
+        proposal = self._heuristic(transaction)
+        return ProposalEnvelope(
+            proposal=proposal,
+            raw_json=proposal.model_dump_json(),
+            model=self.MODEL_ID,
+            usage=None,
+            latency_ms=(time.perf_counter() - started) * 1000,
+        )
+
+    def _heuristic(self, transaction: FailedTransaction) -> LLMRecoveryProposal:
         code = transaction.decline_code.value
         if transaction.days_overdue <= 2 and transaction.contact_attempts == 0:
             return LLMRecoveryProposal(
                 action=LLMAction.SILENT_RETRY,
+                confidence=LLMConfidence.HIGH,
                 rationale=(
                     f"[stub] Failure is {transaction.days_overdue} day(s) old with no "
                     f"contact yet; a transient {code} is most cheaply resolved by "
@@ -400,6 +482,7 @@ class StubDecisionClient:
         if transaction.customer_ltv >= Decimal("1500") and transaction.contact_attempts >= 2:
             return LLMRecoveryProposal(
                 action=LLMAction.SEND_DISCOUNT,
+                confidence=LLMConfidence.MEDIUM,
                 rationale=(
                     f"[stub] ${transaction.customer_ltv:,.2f} LTV with "
                     f"{transaction.contact_attempts} unanswered touches signals churn "
@@ -409,6 +492,7 @@ class StubDecisionClient:
             )
         return LLMRecoveryProposal(
             action=LLMAction.DELAY_RETRY,
+            confidence=LLMConfidence.MEDIUM,
             rationale=(
                 f"[stub] {code} after {transaction.days_overdue} days suggests a "
                 "funding-timing problem; waiting for the next payday window beats "
@@ -439,6 +523,8 @@ class AgentOutcome:
     source: DecisionSource
     rule_name: Optional[str] = None
     error: Optional[str] = None
+    envelope: Optional[ProposalEnvelope] = None
+    policy_snapshot: Mapping[str, object] = field(default_factory=dict)
 
 
 class RecoveryAgent:
@@ -453,6 +539,9 @@ class RecoveryAgent:
         self.policy = policy or PolicyEngine()
         self._decision_client = decision_client
         self._fallback_action = fallback_action
+        # Guards lazy client construction: batch runners call adjudicate() from
+        # several threads, and two of them racing here would build two clients.
+        self._client_lock = threading.Lock()
 
     @property
     def decision_client(self) -> DecisionClient:
@@ -461,12 +550,14 @@ class RecoveryAgent:
         Lazy construction means a queue whose rows are all resolved by policy
         never builds an API client or requires credentials to exist.
         """
-        if self._decision_client is None:
-            self._decision_client = AnthropicDecisionClient()
-        return self._decision_client
+        with self._client_lock:
+            if self._decision_client is None:
+                self._decision_client = AnthropicDecisionClient()
+            return self._decision_client
 
     def adjudicate(self, transaction: FailedTransaction) -> AgentOutcome:
         """Decide one transaction and report which tier decided it."""
+        snapshot = self.policy.snapshot()
         verdict = self.policy.evaluate(transaction)
         if verdict.handled:
             assert verdict.decision is not None  # narrowed by .handled
@@ -475,6 +566,7 @@ class RecoveryAgent:
                 decision=verdict.decision,
                 source=DecisionSource.POLICY,
                 rule_name=verdict.rule_name,
+                policy_snapshot=snapshot,
             )
 
         # Defence in depth: the default rules make this unreachable, but a
@@ -500,19 +592,26 @@ class RecoveryAgent:
                 ),
                 source=DecisionSource.POLICY,
                 rule_name="hard_decline_guard",
+                policy_snapshot=snapshot,
             )
 
         try:
-            proposal = self.decision_client.propose(transaction)
+            envelope = self.decision_client.propose(transaction)
         except LLMDecisionError as exc:
             logger.warning("LLM tier unavailable for %s: %s", transaction.id, exc)
-            return self._fallback_outcome(transaction, str(exc))
+            return self.fallback_outcome(transaction, str(exc), snapshot)
+        except Exception as exc:  # noqa: BLE001 - a client bug must not kill the batch
+            logger.exception("unexpected decision-client failure for %s", transaction.id)
+            return self.fallback_outcome(
+                transaction, f"{type(exc).__name__}: {exc}", snapshot
+            )
 
+        proposal = envelope.proposal
         action = proposal.action.to_recovery_action()
         if action not in LLM_ELIGIBLE_ACTIONS:  # pragma: no cover - schema-enforced
             logger.error("LLM returned out-of-vocabulary action %s", action)
-            return self._fallback_outcome(
-                transaction, f"model returned ineligible action {action.value}"
+            return self.fallback_outcome(
+                transaction, f"model returned ineligible action {action.value}", snapshot
             )
 
         return AgentOutcome(
@@ -524,9 +623,16 @@ class RecoveryAgent:
                 escalated_to_human=False,
             ),
             source=DecisionSource.LLM,
+            envelope=envelope,
+            policy_snapshot=snapshot,
         )
 
-    def _fallback_outcome(self, transaction: FailedTransaction, reason: str) -> AgentOutcome:
+    def fallback_outcome(
+        self,
+        transaction: FailedTransaction,
+        reason: str,
+        snapshot: Mapping[str, object] | None = None,
+    ) -> AgentOutcome:
         """Degrade to the safest reversible action rather than dropping the row.
 
         ``delay_retry`` is chosen because doing nothing yet costs nothing and
@@ -547,6 +653,7 @@ class RecoveryAgent:
             ),
             source=DecisionSource.FALLBACK,
             error=reason,
+            policy_snapshot=dict(snapshot or {}),
         )
 
     def decide(self, transaction: FailedTransaction) -> RecoveryDecision:

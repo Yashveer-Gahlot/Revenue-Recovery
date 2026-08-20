@@ -11,7 +11,11 @@ human should own.
 | `models.py` | Domain schemas (Pydantic v2) and the authoritative decline taxonomy. |
 | `data_generator.py` | Reproducible synthetic `failed_payments.csv` fixtures. |
 | `agent.py` | `PolicyEngine` guardrails, the LLM tier, and the (mocked) execution layer. |
+| `audit.py` | Append-only, hash-chained JSONL audit trail. |
+| `batch_runner.py` | Concurrent batch driver over the CSV, auditing every row. |
 | `tests/test_agent.py` | Guardrail, precedence, boundary, and execution tests. |
+| `tests/test_audit.py` | Record completeness, `confidence_rationale`, tamper evidence. |
+| `tests/test_batch_runner.py` | Row accounting, outage resilience, fail-closed auditing. |
 | `data/failed_payments.csv` | Generated fixture: 100 failed transactions, 70% soft / 30% hard. |
 
 ### `models.py`
@@ -118,3 +122,75 @@ The live path needs credentials — `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`,
 or an `ant auth login` profile. `--offline` swaps in `StubDecisionClient`, a
 deterministic stand-in (not a model, and not the fallback path) so the pipeline
 and tests run without network access.
+
+## Batch processing and the audit trail
+
+```bash
+python3 batch_runner.py --limit 10 --offline --sample-per-source   # 10-row test batch
+python3 batch_runner.py --workers 8                                # full file, live Claude
+python3 audit.py audit/recovery_audit.jsonl                        # verify the chain
+```
+
+### `batch_runner.py`
+
+Rows are fanned out across a thread pool (the work is I/O-bound, so the GIL is
+not a factor), while **audit writes happen on the main thread as futures
+complete** — the hash chain is linked in one place and no `fsync` storm forms
+across workers. Records land in completion order, not input order: a batch that
+dies halfway should have durably logged everything it finished, and
+`row_number` on every record recovers the input ordering.
+
+Nothing can be silently lost:
+
+| Failure | Handling |
+| --- | --- |
+| Row fails schema validation | Logged as `ingest_failure`, run continues |
+| API error, refusal, or client bug | Row degrades to `delay_retry`, marked `fallback` |
+| Audit record cannot be written | **Batch aborts.** Acting on an unrecorded decision is the one failure a compliance system must not tolerate |
+| `Ctrl-C` | Stops scheduling, seals the log with an `interrupted` summary |
+
+`processed + ingest_failures == total_rows` is asserted by the test suite, so
+the audit log always accounts for every input row.
+
+### `audit.py`
+
+One JSONL record per transaction, carrying the input data, the policy result
+(including the thresholds and rule ordering **in force at decision time**), the
+LLM's exact JSON output, the chosen action, and a `confidence_rationale`.
+
+**JSONL over SQLite** — the record is a nested document, the access pattern is
+append-then-read-sequentially, and a single-writer append-only text file has a
+far smaller corruption surface under a crash than a B-tree. A SQLite mirror is
+reasonable for indexed querying later; it is not where the immutable record
+should live.
+
+**Hash chain** — each record carries `prev_hash` and a `record_hash` over its
+canonical JSON. Editing, deleting, or reordering any record breaks every hash
+after it:
+
+```
+before: chain intact: 11 records verified
+edit seq=2, halt_and_churn -> silent_retry
+after : CHAIN BROKEN at sequence 2: record_hash does not match content
+forger recomputes that hash -> CHAIN BROKEN at sequence 3: prev_hash does not match
+```
+
+Forging one record requires rewriting every record after it. This does not
+replace filesystem permissions or WORM storage — it is the layer that tells you
+those failed.
+
+**`confidence_rationale`** is worded differently per tier because the basis
+genuinely differs, and flattening them into one reassuring sentence would be
+the dishonest option:
+
+* `CERTAIN (deterministic).` — cites the arithmetic: *"contact_attempts=4 met
+  or exceeded the fatigue ceiling of 3. No model was consulted; the outcome is
+  reproducible from the input row and the recorded thresholds alone."*
+* `HIGH|MEDIUM|LOW (model self-reported).` — the model's own calibrated
+  confidence, the schema it was constrained to, the guardrails it cleared, and
+  its stated basis.
+* `NONE (degraded).` — *"No model judgement was available (API error 529). …
+  This row carries no decision confidence and must be re-adjudicated."*
+
+Chains continue across runs, so a compliance trail spans the life of the
+system rather than restarting each batch.

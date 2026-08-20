@@ -7,6 +7,7 @@ reaches the model, regardless of what the model would have said.
 
 from __future__ import annotations
 
+import json
 import sys
 from decimal import Decimal
 from pathlib import Path
@@ -19,6 +20,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from agent import (  # noqa: E402
     EXECUTORS,
     AnthropicDecisionClient,
+    ProposalEnvelope,
     DecisionSource,
     LLMDecisionError,
     PolicyEngine,
@@ -29,6 +31,7 @@ from agent import (  # noqa: E402
 )
 from models import (  # noqa: E402
     HARD_DECLINE_CODES,
+    LLMConfidence,
     SOFT_DECLINE_CODES,
     DeclineCode,
     FailedTransaction,
@@ -65,17 +68,25 @@ class SpyClient:
         self.calls: list[FailedTransaction] = []
         self._action = action
 
-    def propose(self, transaction: FailedTransaction) -> LLMRecoveryProposal:
+    def propose(self, transaction: FailedTransaction) -> ProposalEnvelope:
         self.calls.append(transaction)
-        return LLMRecoveryProposal(
-            action=self._action, rationale="spy client canned rationale for tests"
+        proposal = LLMRecoveryProposal(
+            action=self._action,
+            rationale="spy client canned rationale for tests",
+            confidence=LLMConfidence.HIGH,
+        )
+        return ProposalEnvelope(
+            proposal=proposal,
+            raw_json=proposal.model_dump_json(),
+            model="spy://test",
+            latency_ms=0.0,
         )
 
 
 class ExplodingClient:
     """Decision client that always fails, to exercise the degraded path."""
 
-    def propose(self, transaction: FailedTransaction) -> LLMRecoveryProposal:
+    def propose(self, transaction: FailedTransaction) -> ProposalEnvelope:
         raise LLMDecisionError("simulated outage")
 
 
@@ -234,7 +245,11 @@ def test_transaction_id_comes_from_the_record_not_the_model() -> None:
 @pytest.mark.parametrize("forbidden", ["halt_and_churn", "escalate_to_sales", "email_for_new_card"])
 def test_schema_makes_policy_owned_actions_unrepresentable(forbidden: str) -> None:
     with pytest.raises(ValidationError):
-        LLMRecoveryProposal(action=forbidden, rationale="should never validate")
+        LLMRecoveryProposal(
+            action=forbidden,
+            rationale="should never validate",
+            confidence=LLMConfidence.HIGH,
+        )
 
 
 def test_llm_outage_degrades_to_reversible_action() -> None:
@@ -312,6 +327,15 @@ def test_execute_rejects_mismatched_transaction() -> None:
 # ---------------------------------------------------------------------------
 
 
+def test_stub_client_returns_a_raw_json_envelope() -> None:
+    """The offline tier must produce the same artefacts the audit log needs."""
+    envelope = StubDecisionClient().propose(txn())
+    assert envelope.raw_json is not None
+    parsed = json.loads(envelope.raw_json)
+    assert set(parsed) == {"action", "rationale", "confidence"}
+    assert envelope.model == "stub://deterministic"
+
+
 def test_stub_client_only_emits_eligible_actions() -> None:
     stub = StubDecisionClient()
     cases = [
@@ -319,6 +343,6 @@ def test_stub_client_only_emits_eligible_actions() -> None:
         txn(days_overdue=10, contact_attempts=2, customer_ltv="9000.00"),
         txn(days_overdue=8, contact_attempts=1),
     ]
-    actions = {stub.propose(t).action for t in cases}
+    actions = {stub.propose(t).proposal.action for t in cases}
     assert actions <= set(LLMAction)
     assert len(actions) == 3, "stub should exercise all three branches"

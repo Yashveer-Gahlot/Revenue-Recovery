@@ -13,7 +13,7 @@ propagates to every consumer instead of drifting across modules.
 
 from __future__ import annotations
 
-from decimal import Decimal
+from decimal import ROUND_HALF_UP, Decimal
 from enum import Enum
 from types import MappingProxyType
 from typing import Mapping
@@ -32,6 +32,7 @@ __all__ = [
     "DeclineCode",
     "RecoveryAction",
     "LLMAction",
+    "LLMConfidence",
     "FailedTransaction",
     "RecoveryDecision",
     "LLMRecoveryProposal",
@@ -251,6 +252,18 @@ class FailedTransaction(BaseModel):
         description="Realized lifetime value of the customer in USD.",
     )
 
+    @field_validator("amount", "customer_ltv")
+    @classmethod
+    def _canonical_money(cls, value: Decimal) -> Decimal:
+        """Normalise monetary values to exactly two decimal places.
+
+        Without this, ``Decimal("900")`` and ``Decimal("900.00")`` are the same
+        money but serialise differently, so an audit record's own contents
+        depend on how the caller happened to type the number. Financial records
+        need one canonical representation.
+        """
+        return value.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+
     @field_validator("id")
     @classmethod
     def _id_must_not_be_blank(cls, value: str) -> str:
@@ -342,6 +355,20 @@ class RecoveryDecision(BaseModel):
         return self
 
 
+class LLMConfidence(str, Enum):
+    """The model's self-reported confidence in its own proposal.
+
+    Captured because a compliance reviewer auditing a discretionary decision
+    needs to know not just what was chosen but how firmly. A ``LOW`` streak
+    concentrated in one decline code is the signal that a rule is missing from
+    the policy engine.
+    """
+
+    HIGH = "high"
+    MEDIUM = "medium"
+    LOW = "low"
+
+
 class LLMRecoveryProposal(BaseModel):
     """The LLM-facing projection of :class:`RecoveryDecision`.
 
@@ -370,5 +397,14 @@ class LLMRecoveryProposal(BaseModel):
         description=(
             "One or two sentences citing the specific signals that drove the "
             "action: decline code, days overdue, contact attempts, and LTV."
+        ),
+    )
+    confidence: LLMConfidence = Field(
+        ...,
+        description=(
+            "How firmly the signals support this action. 'high': the signals "
+            "point one way with no material counter-argument. 'medium': a "
+            "defensible call with a real alternative. 'low': the signals are "
+            "thin or conflicting and a reviewer should look at this row."
         ),
     )
