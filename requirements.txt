@@ -1,1 +1,2 @@
 pydantic>=2.7,<3
+anthropic>=0.75

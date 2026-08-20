@@ -31,8 +31,11 @@ __all__ = [
     "DeclineType",
     "DeclineCode",
     "RecoveryAction",
+    "LLMAction",
     "FailedTransaction",
     "RecoveryDecision",
+    "LLMRecoveryProposal",
+    "LLM_ELIGIBLE_ACTIONS",
     "SOFT_DECLINE_CODES",
     "HARD_DECLINE_CODES",
     "DECLINE_TAXONOMY",
@@ -139,22 +142,58 @@ if _missing:  # pragma: no cover - guards developer error, not runtime input
 
 
 class RecoveryAction(str, Enum):
-    """The closed set of actions the recovery agent is allowed to take.
+    """The closed set of actions the recovery system is allowed to take.
 
-    Keeping this closed (rather than free-text) is what makes the agent's
-    output auditable and safely executable by downstream automation.
+    Keeping this closed (rather than free-text) is what makes the output
+    auditable and safely executable by downstream automation.
+
+    The set is split across two tiers of authority:
+
+    * **Policy-owned** -- ``EMAIL_FOR_NEW_CARD``, ``HALT_AND_CHURN``,
+      ``ESCALATE_TO_SALES``. Emitted only by the deterministic policy engine.
+      Each is terminal, costly, or commits a human being, so it must be
+      decided by reviewable code rather than by a model.
+    * **Model-owned** -- ``SILENT_RETRY``, ``SEND_DISCOUNT``, ``DELAY_RETRY``.
+      Reversible, low-blast-radius actions on soft declines that already
+      cleared every guardrail. This is the only tier the LLM can choose from,
+      and the constraint is enforced by the JSON schema it responds under,
+      not by asking it nicely in a prompt.
     """
 
-    RETRY_PAYMENT_NOW = "retry_payment_now"
-    SCHEDULE_SMART_RETRY = "schedule_smart_retry"
-    SEND_DUNNING_EMAIL = "send_dunning_email"
-    SEND_SMS_REMINDER = "send_sms_reminder"
-    REQUEST_CARD_UPDATE = "request_card_update"
-    OFFER_PAYMENT_PLAN = "offer_payment_plan"
-    ESCALATE_TO_HUMAN = "escalate_to_human"
-    CANCEL_SUBSCRIPTION = "cancel_subscription"
-    WRITE_OFF = "write_off"
-    NO_ACTION = "no_action"
+    # -- Policy-owned (deterministic, never model-selected) -----------------
+    EMAIL_FOR_NEW_CARD = "email_for_new_card"
+    HALT_AND_CHURN = "halt_and_churn"
+    ESCALATE_TO_SALES = "escalate_to_sales"
+
+    # -- Model-owned (selected by the LLM within the guardrails) -----------
+    SILENT_RETRY = "silent_retry"
+    SEND_DISCOUNT = "send_discount"
+    DELAY_RETRY = "delay_retry"
+
+
+class LLMAction(str, Enum):
+    """The strict subset of actions the LLM may return.
+
+    This exists so the constraint lives in the response *schema*: the model is
+    structurally incapable of emitting ``halt_and_churn`` or
+    ``escalate_to_sales``, rather than merely instructed not to. Every member
+    must have an identically-valued :class:`RecoveryAction` counterpart.
+    """
+
+    SILENT_RETRY = "silent_retry"
+    SEND_DISCOUNT = "send_discount"
+    DELAY_RETRY = "delay_retry"
+
+    def to_recovery_action(self) -> RecoveryAction:
+        """Widen to the full action vocabulary."""
+        return RecoveryAction(self.value)
+
+
+#: Actions the LLM tier is permitted to produce, for defence-in-depth checks
+#: on the agent side even though the schema already constrains the model.
+LLM_ELIGIBLE_ACTIONS: frozenset[RecoveryAction] = frozenset(
+    RecoveryAction(action.value) for action in LLMAction
+)
 
 
 # ---------------------------------------------------------------------------
@@ -291,12 +330,45 @@ class RecoveryDecision(BaseModel):
     def _escalation_flag_matches_action(self) -> "RecoveryDecision":
         """Keep the flag and the action from contradicting each other.
 
-        Downstream routing reads ``escalated_to_human``; an
-        ``ESCALATE_TO_HUMAN`` action with the flag unset would silently
-        auto-execute a case the agent explicitly declined to own.
+        Downstream routing reads ``escalated_to_human`` to decide whether a
+        case lands in a human queue; an ``ESCALATE_TO_SALES`` action with the
+        flag unset would silently auto-execute a case the system explicitly
+        handed to a person.
         """
-        if self.action_taken is RecoveryAction.ESCALATE_TO_HUMAN and not self.escalated_to_human:
+        if self.action_taken is RecoveryAction.ESCALATE_TO_SALES and not self.escalated_to_human:
             raise ValueError(
-                "action_taken=escalate_to_human requires escalated_to_human=True"
+                "action_taken=escalate_to_sales requires escalated_to_human=True"
             )
         return self
+
+
+class LLMRecoveryProposal(BaseModel):
+    """The LLM-facing projection of :class:`RecoveryDecision`.
+
+    The model is asked for only the two fields it is actually qualified to
+    produce. ``transaction_id`` is filled in by the agent from the record it
+    dispatched -- never by the model, which would let a hallucinated id
+    misroute a real action -- and ``escalated_to_human`` is always ``False``
+    on this path because escalation is a policy-owned outcome.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True, str_strip_whitespace=True)
+
+    action: LLMAction = Field(
+        ...,
+        description=(
+            "silent_retry: re-present the card now without contacting the "
+            "customer. send_discount: offer a one-time discount to convert a "
+            "price-sensitive or churn-risk account. delay_retry: wait for a "
+            "better attempt window (e.g. payday) before re-presenting."
+        ),
+    )
+    rationale: str = Field(
+        ...,
+        min_length=10,
+        max_length=600,
+        description=(
+            "One or two sentences citing the specific signals that drove the "
+            "action: decline code, days overdue, contact attempts, and LTV."
+        ),
+    )
