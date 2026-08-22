@@ -13,9 +13,11 @@ human should own.
 | `agent.py` | `PolicyEngine` guardrails, the LLM tier, and the (mocked) execution layer. |
 | `audit.py` | Append-only, hash-chained JSONL audit trail. |
 | `batch_runner.py` | Concurrent batch driver over the CSV, auditing every row. |
+| `evaluator.py` | ROI dashboard rendered from the audit log with `rich`. |
 | `tests/test_agent.py` | Guardrail, precedence, boundary, and execution tests. |
 | `tests/test_audit.py` | Record completeness, `confidence_rationale`, tamper evidence. |
 | `tests/test_batch_runner.py` | Row accounting, outage resilience, fail-closed auditing. |
+| `tests/test_evaluator.py` | Metric arithmetic and the honesty constraints. |
 | `data/failed_payments.csv` | Generated fixture: 100 failed transactions, 70% soft / 30% hard. |
 
 ### `models.py`
@@ -194,3 +196,53 @@ the dishonest option:
 
 Chains continue across runs, so a compliance trail spans the life of the
 system rather than restarting each batch.
+
+## ROI evaluation
+
+```bash
+python3 evaluator.py                              # dashboard for the latest run
+python3 evaluator.py --all-runs                   # aggregate, latest decision per transaction
+python3 evaluator.py --export-svg report.svg      # crisp, scalable artifact
+```
+
+Four metrics, computed only from the audit log — no figure is entered by hand:
+
+1. **Total revenue at risk** — the sum of every failed charge, split soft/hard.
+   LTV exposure is tracked separately, because the charge and the relationship
+   are different quantities.
+2. **Projected recovery** — the 60% / 20% assumptions applied to
+   `silent_retry` and `email_for_new_card`.
+3. **Actions blocked by stopping rules** — per rule, with the value held.
+4. **Exception list** — rows that failed processing: `UNPROCESSED` (never
+   parsed) and `DEGRADED` (adjudicated without model judgement).
+
+### Why the recovery figure says "projected", not "measured"
+
+It applies assumptions to actions taken. The execution layer is mocked, so not
+one charge has been re-presented to an issuer and no settlement data exists. A
+number derived from an assumption is a model output, and the first reviewer to
+ask *"measured how?"* would find nothing behind it.
+
+So the report makes the distinction impossible to miss: the projected column
+sits beside a `Measured` column reading `no data`, the assumed rate prints on
+every row that has one, and the assumptions panel states the provenance. When
+real settlement outcomes arrive they fill the `Measured` column and the two can
+finally be compared — which is the entire reason for keeping them apart now.
+
+Three further constraints keep the numbers defensible:
+
+* **Unmodelled actions contribute exactly zero.** Only two of six actions carry
+  a rate, so the projection is a floor over a subset, not a forecast.
+  `$14,395.82` of gross exposure is *excluded* rather than estimated.
+* **Blocks are split by basis.** A retry on a hard decline is *provably* futile
+  — the taxonomy guarantees failure — so preventing it is a demonstrable
+  saving. Halting outreach after three attempts is a policy choice whose
+  correctness this data cannot prove, and it is labelled `policy choice`
+  instead of being folded into the same total.
+* **Write-offs are never recovery.** `halt_and_churn` abandons its receivable;
+  that money stays in revenue at risk and contributes nothing to the projection.
+
+The hash chain is verified before any figure is printed. A broken chain renders
+a full-width banner (*"These figures are derived from a log that cannot be
+trusted. Do not report them."*) and exits non-zero, because a report is only as
+trustworthy as the log beneath it.
