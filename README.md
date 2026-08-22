@@ -1,176 +1,374 @@
-# Revenue Recovery
+# AI Revenue Recovery
 
-AI-driven recovery of failed subscription payments: ingest failed charges, decide
-the cheapest next action that recovers the revenue, and escalate the cases a
-human should own.
+An agentic system for recovering failed subscription payments. A deterministic
+policy engine decides what it can; an LLM decides only what is left; every
+decision lands in a tamper-evident audit trail.
 
-## Architecture
-
-| Module | Responsibility |
-| --- | --- |
-| `models.py` | Domain schemas (Pydantic v2) and the authoritative decline taxonomy. |
-| `data_generator.py` | Reproducible synthetic `failed_payments.csv` fixtures. |
-| `agent.py` | `PolicyEngine` guardrails, the LLM tier, and the (mocked) execution layer. |
-| `audit.py` | Append-only, hash-chained JSONL audit trail. |
-| `batch_runner.py` | Concurrent batch driver over the CSV, auditing every row. |
-| `evaluator.py` | ROI dashboard rendered from the audit log with `rich`. |
-| `generate_stress_data.py` | 25-row adversarial corpus + expected-disposition manifest. |
-| `tests/test_agent.py` | Guardrail, precedence, boundary, and execution tests. |
-| `tests/test_audit.py` | Record completeness, `confidence_rationale`, tamper evidence. |
-| `tests/test_batch_runner.py` | Row accounting, outage resilience, fail-closed auditing. |
-| `tests/test_evaluator.py` | Metric arithmetic and the honesty constraints. |
-| `tests/test_suite.py` | Guardrails, adversarial corpus conformance, resilience. |
-| `data/failed_payments.csv` | Generated fixture: 100 failed transactions, 70% soft / 30% hard. |
-
-### `models.py`
-
-* `DeclineCode` — gateway decline codes modelled on Stripe/Adyen responses.
-* `DeclineType` / `DECLINE_TAXONOMY` — the single source of truth mapping each
-  code to `soft` (transient, retryable) or `hard` (terminal for that credential).
-  `expired_card` is **hard**: the stored credential can never authorize again,
-  even though the customer is recoverable via a card-update request.
-* `FailedTransaction` — `id`, `amount`, `decline_code`, `days_overdue`,
-  `contact_attempts`, `customer_ltv`, plus derived `decline_type` /
-  `is_retryable`.
-* `RecoveryAction` — the closed set of actions the system may take, split into a
-  policy-owned tier (`email_for_new_card`, `halt_and_churn`, `escalate_to_sales`)
-  and a model-owned tier (`silent_retry`, `send_discount`, `delay_retry`).
-* `LLMAction` / `LLMRecoveryProposal` — the narrow projection the LLM answers
-  under. The model is *structurally* unable to return a policy-owned action:
-  those strings are not in the JSON schema it decodes against.
-* `RecoveryDecision` — `transaction_id`, `action_taken`, `rationale`,
-  `escalated_to_human`, with a validator preventing an `escalate_to_human`
-  action from shipping with the escalation flag unset.
-
-Both models are frozen and `extra="forbid"`, so a typo'd field is an error
-rather than a silently ignored attribute.
-
-## Quickstart
+**The design claim:** the interesting problem in agentic payments is not
+getting a model to choose an action — it is *bounding what the model is allowed
+to choose at all*. Here the LLM cannot churn a customer, escalate to a human,
+or declare a card dead, because those strings are absent from the JSON schema it
+decodes against. On the bundled 100-row fixture, **57% of the queue never
+reaches the model**.
 
 ```bash
 pip install -r requirements.txt
-python3 data_generator.py                          # 100 rows -> data/failed_payments.csv
-python3 data_generator.py --rows 5000 --seed 7     # larger eval set
-python3 data_generator.py --soft-ratio 0.5 --output data/hard_skewed.csv
+python3 demo.py          # live batch + executive ROI scorecard
+python3 -m pytest tests/ -q   # 286 tests
 ```
 
-The generator is deterministic: the same `--seed` always produces a
-byte-identical CSV. The soft/hard mix is allocated exactly rather than sampled,
-so a 100-row file is 70/30 on the nose instead of landing anywhere in the
-±4.6-point band an independent Bernoulli draw would give you.
+---
 
-### `agent.py`
+## Contents
 
-Two tiers, in this order:
-
-```
-FailedTransaction -> PolicyEngine.evaluate() -> [rule fired?] -> RecoveryDecision
-                                                     |
-                                                    (no)
-                                                     v
-                                        DecisionClient.propose()  (JSON schema)
-                                                     v
-                                             RecoveryDecision
-                                                     v
-                                          execute()  (mocked side effects)
-```
-
-**`PolicyEngine`** — hardcoded stopping rules, evaluated in order, first match
-wins. No network, no tokens, no model judgement:
-
-| # | Rule | Condition | Action |
-| --- | --- | --- | --- |
-| 1 | `hard_decline_terminal` | `decline_code` is a hard decline | `email_for_new_card` |
-| 2 | `contact_fatigue_exhausted` | `contact_attempts >= 3` | `halt_and_churn` |
-| 3 | `high_value_aged_receivable` | `days_overdue > 14` **and** `customer_ltv > 500` | `escalate_to_sales` |
-
-Rules are a declarative ordered tuple rather than an `if`/`elif` chain, so
-precedence is inspectable, each rule is unit-testable in isolation, the firing
-rule's name lands in the audit log, and thresholds live in one
-`PolicyThresholds` object that finance can tune per segment.
-
-Anything surviving all three is — by construction — a soft decline with fewer
-than three touches that is either recent or low-value. That is the only traffic
-the LLM sees, and on the bundled fixture it is 43% of the queue: **57% of rows
-are decided with zero LLM calls.**
-
-Note the rule 2 / rule 3 interaction: an aged, high-value account already
-contacted three times is churned rather than escalated, because fatigue is
-checked first. That is a deliberate trade-off, and reordering the rule tuple
-(see `test_rule_order_is_swappable`) flips it.
-
-**LLM tier** — `AnthropicDecisionClient` calls `client.messages.parse(...)` with
-`output_format=LLMRecoveryProposal`, so the response is schema-constrained and
-returned as a validated Pydantic instance. `transaction_id` is filled in from
-our own record, never from the model, so a hallucinated id cannot misroute a
-real action. On any API failure or refusal the agent degrades to `delay_retry`
-— the reversible option — and marks the outcome `fallback` rather than dropping
-the row.
-
-**Execution** — `execute()` dispatches through the `EXECUTORS` registry to
-mocked side effects (card-update email, churn write-off, CRM task,
-re-presentment, coupon, scheduled retry). A startup check fails loudly if any
-`RecoveryAction` lacks an executor. Swapping the registry for live callables is
-the only change needed to go real.
-
-## Running the agent
-
-```bash
-python3 agent.py --offline                        # stub tier, no API key needed
-python3 agent.py --offline --execute --verbose    # + mocked side effects and rationales
-python3 agent.py --limit 20 --json data/decisions.json   # live Claude calls
-python3 -m pytest tests/ -q
-```
-
-The live path needs credentials — `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`,
-or an `ant auth login` profile. `--offline` swaps in `StubDecisionClient`, a
-deterministic stand-in (not a model, and not the fallback path) so the pipeline
-and tests run without network access.
-
-## Batch processing and the audit trail
-
-```bash
-python3 batch_runner.py --limit 10 --offline --sample-per-source   # 10-row test batch
-python3 batch_runner.py --workers 8                                # full file, live Claude
-python3 audit.py audit/recovery_audit.jsonl                        # verify the chain
-```
-
-### `batch_runner.py`
-
-Rows are fanned out across a thread pool (the work is I/O-bound, so the GIL is
-not a factor), while **audit writes happen on the main thread as futures
-complete** — the hash chain is linked in one place and no `fsync` storm forms
-across workers. Records land in completion order, not input order: a batch that
-dies halfway should have durably logged everything it finished, and
-`row_number` on every record recovers the input ordering.
-
-Nothing can be silently lost:
-
-| Failure | Handling |
+| File | Role |
 | --- | --- |
-| Row fails schema validation | Logged as `ingest_failure`, run continues |
-| API error, refusal, or client bug | Row degrades to `delay_retry`, marked `fallback` |
-| Audit record cannot be written | **Batch aborts.** Acting on an unrecorded decision is the one failure a compliance system must not tolerate |
-| `Ctrl-C` | Stops scheduling, seals the log with an `interrupted` summary |
+| `models.py` | Pydantic schemas, decline taxonomy, the closed action vocabulary. |
+| `agent.py` | `PolicyEngine` guardrails, the LLM tier, mocked execution layer. |
+| `audit.py` | Append-only, hash-chained JSONL audit trail. |
+| `batch_runner.py` | Concurrent batch driver; audits every row exactly once. |
+| `evaluator.py` | ROI dashboard computed from the audit log. |
+| `demo.py` | Live-updating CLI demo + executive scorecard. |
+| `data_generator.py` | Reproducible 100-row `failed_payments.csv`. |
+| `generate_stress_data.py` | 25-row adversarial corpus + expected-disposition manifest. |
+| `tests/` | 286 tests across five suites. |
 
-`processed + ingest_failures == total_rows` is asserted by the test suite, so
-the audit log always accounts for every input row.
+---
 
-### `audit.py`
+## System architecture
 
-One JSONL record per transaction, carrying the input data, the policy result
-(including the thresholds and rule ordering **in force at decision time**), the
-LLM's exact JSON output, the chosen action, and a `confidence_rationale`.
+```mermaid
+flowchart TD
+    CSV[failed_payments.csv] --> IN{{"Ingest<br/>Pydantic validation"}}
+    IN -->|malformed| EX[["ingest_failure<br/>logged, run continues"]]
+    IN -->|valid| PE
 
-**JSONL over SQLite** — the record is a nested document, the access pattern is
-append-then-read-sequentially, and a single-writer append-only text file has a
-far smaller corruption surface under a crash than a B-tree. A SQLite mirror is
-reasonable for indexed querying later; it is not where the immutable record
-should live.
+    subgraph PE ["PolicyEngine — deterministic, no network, first match wins"]
+        direction TB
+        R0{"decline code<br/>not in taxonomy?"} -->|yes| A0[halt_for_manual_review]
+        R0 -->|no| R1{"hard decline?"}
+        R1 -->|yes| A1[email_for_new_card]
+        R1 -->|no| R2{"contact_attempts >= 3?"}
+        R2 -->|yes| A2[halt_and_churn]
+        R2 -->|no| R3{"overdue > 14d<br/>AND LTV > $500?"}
+        R3 -->|yes| A3[escalate_to_sales]
+    end
 
-**Hash chain** — each record carries `prev_hash` and a `record_hash` over its
-canonical JSON. Editing, deleting, or reordering any record breaks every hash
-after it:
+    R3 -->|no rule fired| LLM
+    LLM["Claude — messages.parse<br/>schema admits exactly 3 actions"] -->|ok| A4["silent_retry<br/>send_discount<br/>delay_retry"]
+    LLM -->|"timeout / 429 / 5xx<br/>refusal / malformed"| FB["halt_for_manual_review<br/>marked degraded"]
+
+    A0 & A1 & A2 & A3 & A4 & FB --> DEC[RecoveryDecision]
+    DEC --> AUD[("Audit trail<br/>hash-chained JSONL")]
+    AUD --> EXEC["execute() — mocked side effects"]
+    AUD --> ROI["evaluator.py — ROI dashboard"]
+    EX --> AUD
+```
+
+<details>
+<summary>ASCII equivalent</summary>
+
+```
+  failed_payments.csv
+          |
+          v
+  +----------------+  malformed   +--------------------------------+
+  |    Ingest      |------------->| ingest_failure (run continues) |
+  | (Pydantic)     |              +--------------------------------+
+  +----------------+                              |
+          | valid                                 |
+          v                                       |
+  +==========================================+    |
+  |  PolicyEngine  (ordered, first match)    |    |
+  |                                          |    |
+  |  0. unknown code?  -> halt_for_manual_review   |
+  |  1. hard decline?  -> email_for_new_card  |    |
+  |  2. attempts >= 3? -> halt_and_churn      |    |
+  |  3. >14d AND >$500 -> escalate_to_sales   |    |
+  +==========================================+    |
+          | nothing fired                         |
+          v                                       |
+  +------------------------------------------+    |
+  |  Claude  (messages.parse)                |    |
+  |  schema = {silent_retry, send_discount,  |    |
+  |            delay_retry}  <- only these   |    |
+  +------------------------------------------+    |
+          |                    | failure          |
+          |                    v                  |
+          |    halt_for_manual_review (degraded)  |
+          v                    |                  |
+      RecoveryDecision <-------+                  |
+          |                                       |
+          v                                       |
+  +----------------------------+ <----------------+
+  |  Audit trail (JSONL)       |
+  |  prev_hash -> record_hash  |
+  +----------------------------+
+          |                \
+          v                 v
+     execute()         evaluator.py
+   (mocked I/O)        (ROI report)
+```
+</details>
+
+### Two tiers of authority
+
+| Tier | Actions | Who decides |
+| --- | --- | --- |
+| **Policy-owned** | `email_for_new_card`, `halt_and_churn`, `escalate_to_sales`, `halt_for_manual_review` | Deterministic code only. Terminal, costly, or commits a human. |
+| **Model-owned** | `silent_retry`, `send_discount`, `delay_retry` | The LLM, within the guardrails. Reversible, low blast radius. |
+
+The separation is **structural, not instructional**. `LLMRecoveryProposal.action`
+is an enum of exactly three values, and that enum is what becomes the JSON
+schema on the wire:
+
+```
+request output_config.format.schema.$defs.LLMAction.enum
+  = ["delay_retry", "send_discount", "silent_retry"]
+```
+
+A prompt saying "don't churn customers" is a suggestion. A schema without
+`halt_and_churn` in it is a guarantee. The model also never supplies
+`transaction_id` — the agent fills it from the dispatched record, so a
+hallucinated id cannot misroute a real side effect.
+
+---
+
+## The policy guardrails
+
+Rules are a declarative ordered tuple, not an `if`/`elif` chain, so precedence
+is inspectable, each rule is unit-testable alone, the firing rule's name lands
+in the audit record, and thresholds live in one `PolicyThresholds` object that
+can be tuned per segment without touching rule logic.
+
+| # | Rule | Condition | Action | Why it runs before the LLM |
+| --- | --- | --- | --- | --- |
+| 0 | `unknown_decline_quarantine` | code absent from the taxonomy | `halt_for_manual_review` | Guessing soft retries a possibly stolen card; guessing hard tells a customer with a good card that it is dead. |
+| 1 | `hard_decline_terminal` | decline type is HARD | `email_for_new_card` | The taxonomy *guarantees* a retry fails. Paying a model to re-derive that is waste. |
+| 2 | `contact_fatigue_exhausted` | `contact_attempts >= 3` | `halt_and_churn` | Further outreach damages the relationship and risks spam classification. |
+| 3 | `high_value_aged_receivable` | `days_overdue > 14` **and** `customer_ltv > 500` | `escalate_to_sales` | Automated dunning has had its window; a human recovers more value than another retry. |
+
+Four reasons the guardrails come first rather than filtering the model's output:
+
+* **Cost** — 57% of a real dunning queue is settled by three rules.
+* **Safety** — terminal actions must be decided by code that shows up in a diff.
+* **Availability** — the queue keeps draining when the API is down; only the
+  discretionary tier degrades.
+* **Auditability** — *"why did you stop contacting me?"* answers with a rule
+  name and a threshold, not generated prose.
+
+### Documented trade-offs
+
+**Rule 2 precedes rule 3.** An aged, high-value account already contacted three
+times is churned rather than escalated. That is a real business decision, not an
+accident; reordering the tuple flips it, and `test_rule_order_is_swappable`
+demonstrates the swap so the choice stays visible.
+
+**Boundaries are strict and pinned.** `contact_attempts == 2` passes and `== 3`
+stops; `days_overdue == 14` and `customer_ltv == 500.00` both fail to escalate.
+The whole 0–5 attempt curve is asserted, so an off-by-one anywhere fails a test.
+
+### Degraded mode
+
+Any API timeout, rate limit, 5xx, refusal, malformed response, or unexpected
+client bug degrades that row to **`halt_for_manual_review`** and marks it
+`fallback`. A degraded row has had *no* judgement applied to it; guessing an
+action — even a mild one — would put an unreviewed decision into the same audit
+trail as reviewed ones. The batch always completes.
+
+---
+
+## Benchmark results
+
+Fixture: `data/failed_payments.csv`, 100 synthetic failed charges, 70% soft /
+30% hard declines. Offline decision tier (deterministic stub), so the numbers
+are reproducible without an API key.
+
+### Recovery rate — projected, not measured
+
+| Metric | Value |
+| --- | --- |
+| Total revenue at risk | **$17,773.93** across 100 charges |
+| Projected recovery | **$718.41** |
+| Recovery rate | **4.0%** of revenue at risk |
+| Gross under the model | $3,378.11 (19% of exposure) |
+| Gross *excluded* from the model | $14,395.82 |
+| Written off on purpose | $3,890.05 (`halt_and_churn`) |
+
+Per-action, with assumed rates applied only where one was supplied:
+
+| Action | Txns | Gross at risk | Assumed rate | Projected |
+| --- | ---: | ---: | ---: | ---: |
+| `delay_retry` | 38 | $7,298.63 | unmodelled | $0.00 |
+| `halt_and_churn` | 22 | $3,890.05 | written off | $0.00 |
+| `email_for_new_card` | 30 | $3,271.12 | 20% | $654.22 |
+| `escalate_to_sales` | 5 | $1,855.66 | unmodelled | $0.00 |
+| `send_discount` | 1 | $1,351.48 | unmodelled | $0.00 |
+| `silent_retry` | 4 | $106.99 | 60% | $64.19 |
+
+> **The 4.0% is deliberately unflattering.** `delay_retry` — the largest bucket
+> at $7,298.63 — carries no success-rate assumption and contributes zero. Four
+> of six actions are unmodelled, so **$14,395.82 of exposure is excluded rather
+> than estimated**, and the figure is a floor over a subset, not a forecast.
+> Inventing a rate for `delay_retry` would roughly triple the headline and make
+> the whole report unfalsifiable.
+
+> **"Projected", never "measured".** The rates are planning assumptions applied
+> to actions taken. The execution layer is mocked — not one charge has been
+> re-presented to an issuer, and no settlement data exists. The report keeps a
+> `Measured` column reading `no data` so the distinction survives a screenshot.
+> When real outcomes arrive they fill that column, and model can finally be
+> compared against reality.
+
+### False-positive prevention: what it saves and what it costs
+
+The stopping rules prevented **57 automated actions holding $9,016.83**. Those
+blocks are not all equal, and the report splits them:
+
+| Rule | Blocked | Value held | Basis | Prevented |
+| --- | ---: | ---: | --- | --- |
+| `hard_decline_terminal` | 30 | $3,271.12 | **provable** | retry of a permanently dead credential |
+| `contact_fatigue_exhausted` | 22 | $3,890.05 | policy choice | a 4th+ contact to a non-responder |
+| `high_value_aged_receivable` | 5 | $1,855.66 | policy choice | an automated touch on a high-value account |
+
+**The saving.** 30 blocks are *provably* futile retries — the decline taxonomy
+guarantees they fail. Each avoided retry saves an interchange fee and a step
+toward card-network excessive-retry penalties. This is the only category that
+can be called a demonstrable win.
+
+**The cost.** Prevention is not free. `halt_and_churn` **abandons $3,890.05** it
+might have recovered with more outreach, and 27 of the 57 blocks encode business
+preference whose correctness this data cannot prove. Presenting all 57 as
+"prevented false positives" would be the overclaim a reviewer probes first, so
+the dashboard labels them `policy choice` and the write-off is counted as
+revenue at risk, never as recovery.
+
+**The compute saving is unambiguous:** 57 of 100 rows never reached the API.
+Token telemetry is unavailable in offline runs, so no dollar figure for avoided
+API spend is asserted.
+
+### Adversarial corpus
+
+`data/stress_test.csv` — 25 hostile rows, each declaring an expected
+disposition the suite asserts against in both ingestion modes:
+
+| Disposition | Rows | Meaning |
+| --- | ---: | --- |
+| `rejected` | 15 | Must fail validation, logged as `ingest_failure` |
+| `quarantined` | 4 | Parses under `--lenient`, then halts for manual review |
+| `normalised` | 3 | A known code in disguise; resolved, then adjudicated |
+| `adjudicated` | 3 | Hostile but valid — must be processed, not dropped |
+
+Covering `$0.00`, `-$50.00`, `NaN`, `Infinity`, `1E999`, `$49.00`, `1,299.00`,
+missing fields, blank/unknown codes (`fraud_suspected_v2`, `bank_maintenance`,
+`regulatory_hold`), other processors' spellings (`card_expired`,
+`account_closed`), $100,000 LTV, 365 days overdue, and a spreadsheet-formula
+injection id. The strongest assertion: **no row dispositioned `rejected` or
+`quarantined` ever produces a retry action.**
+
+### Test suite
+
+```
+ Suite / test class                       Covers                           Tests   Pass   Fail
+ ────────────────────────────────────────────────────────────────────────────────────────────
+ tests/test_agent.py                      policy engine & LLM tier            53     53      0
+ tests/test_audit.py                      audit trail & tamper evidence       18     18      0
+ tests/test_batch_runner.py               batch accounting & failures         12     12      0
+ tests/test_evaluator.py                  ROI metric arithmetic               24     24      0
+ tests/test_suite.py                      guardrails, corpus, resilience     179    179      0
+ ────────────────────────────────────────────────────────────────────────────────────────────
+ TOTAL                                                                       286    286      0
+```
+
+---
+
+## Audit trail schema
+
+One append-only JSONL record per transaction. `processed + ingest_failures ==
+total_rows` is asserted by the suite, so the log always accounts for every input
+row.
+
+```jsonc
+{
+  "schema_version": 1,
+  "sequence": 1,                       // contiguous; a gap breaks verification
+  "record_id": "aud_d033f844...",
+  "run_id": "run_d50fa1eb5b18",
+  "logged_at": "2026-08-20T20:52:09.467Z",   // always UTC
+  "prev_hash": "0000…0000",            // chain link to the previous record
+  "event": "decision",                 // | "ingest_failure" | "run_summary"
+  "row_number": 9,                     // recovers input order
+  "transaction_id": "txn_a53fabf3e3fc",
+
+  "input": {                           // the validated row, verbatim
+    "id": "txn_a53fabf3e3fc",
+    "amount": "19.00",                 // Decimal as string — never float
+    "decline_code": "try_again_later",
+    "raw_decline_code": null,          // gateway's original, if it differed
+    "days_overdue": 7,
+    "contact_attempts": 1,
+    "customer_ltv": "239.04",
+    "decline_type": "soft",            // derived
+    "is_retryable": true               // derived
+  },
+
+  "policy": {
+    "rule_fired": null,                // or the rule's name
+    "bypassed_llm": false,
+    "configuration": {                 // thresholds IN FORCE at decision time
+      "rules_in_order": ["unknown_decline_quarantine", "hard_decline_terminal",
+                         "contact_fatigue_exhausted", "high_value_aged_receivable"],
+      "thresholds": {"max_contact_attempts": 3, "aging_days": 14,
+                     "high_value_ltv": "500"}
+    }
+  },
+
+  "llm": {
+    "invoked": true,
+    "model": "claude-opus-5",
+    "raw_json_output": "{\"action\":\"delay_retry\",\"rationale\":\"…\",\"confidence\":\"medium\"}",
+    "parsed_output": {"action": "delay_retry", "rationale": "…", "confidence": "medium"},
+    "usage": {"input_tokens": 412, "output_tokens": 63},
+    "latency_ms": 1840.2,
+    "request_id": "req_018Ee…"
+    // when not invoked: "skip_reason", and "error" on a degraded row
+  },
+
+  "decision_source": "llm",            // policy | llm | fallback
+  "chosen_action": "delay_retry",
+  "escalated_to_human": false,
+  "decision": { "transaction_id": "…", "action_taken": "delay_retry",
+                "rationale": "[llm] …", "escalated_to_human": false },
+
+  "confidence_rationale": "MEDIUM (model self-reported). …",
+  "record_hash": "463798c9…"           // SHA-256 over the canonical JSON above
+}
+```
+
+**Why JSONL and not SQLite.** The record is a nested document, the access
+pattern is append-then-read-sequentially, and a single-writer append-only text
+file has a far smaller corruption surface under a crash than a B-tree. A SQLite
+mirror is reasonable for indexed querying later; it is not where the immutable
+record should live.
+
+**`raw_json_output` is the model's exact emitted text**, retained pre-parse.
+Parsing destroys the original artefact, and an audit trail must keep it.
+
+**`confidence_rationale` is worded per tier**, because the basis genuinely
+differs — flattening them into one reassuring sentence would be the dishonest
+option:
+
+* `CERTAIN (deterministic).` — cites the arithmetic: *"contact_attempts=4 met or
+  exceeded the fatigue ceiling of 3. No model was consulted."*
+* `HIGH|MEDIUM|LOW (model self-reported).` — the model's calibrated confidence,
+  the schema it was constrained to, the guardrails it cleared, its stated basis.
+* `NONE (degraded).` — *"No model judgement was available (API error 529). …
+  must be re-adjudicated."*
+
+### Tamper evidence
+
+Each record commits to its predecessor. Editing, deleting, or reordering any
+record breaks every hash after it:
 
 ```
 before: chain intact: 11 records verified
@@ -181,143 +379,78 @@ forger recomputes that hash -> CHAIN BROKEN at sequence 3: prev_hash does not ma
 
 Forging one record requires rewriting every record after it. This does not
 replace filesystem permissions or WORM storage — it is the layer that tells you
-those failed.
+those failed. `evaluator.py` verifies the chain *before* printing any figure and
+refuses to report on a broken log.
 
-**`confidence_rationale`** is worded differently per tier because the basis
-genuinely differs, and flattening them into one reassuring sentence would be
-the dishonest option:
+Durability is deliberately expensive: every record is `fsync`-ed before `log()`
+returns, and a failure to *write* an audit record aborts the batch. Acting on a
+decision that could not be recorded is the one failure a compliance system must
+not tolerate.
 
-* `CERTAIN (deterministic).` — cites the arithmetic: *"contact_attempts=4 met
-  or exceeded the fatigue ceiling of 3. No model was consulted; the outcome is
-  reproducible from the input row and the recorded thresholds alone."*
-* `HIGH|MEDIUM|LOW (model self-reported).` — the model's own calibrated
-  confidence, the schema it was constrained to, the guardrails it cleared, and
-  its stated basis.
-* `NONE (degraded).` — *"No model judgement was available (API error 529). …
-  This row carries no decision confidence and must be re-adjudicated."*
+---
 
-Chains continue across runs, so a compliance trail spans the life of the
-system rather than restarting each batch.
-
-## ROI evaluation
+## One-command setup
 
 ```bash
-python3 evaluator.py                              # dashboard for the latest run
-python3 evaluator.py --all-runs                   # aggregate, latest decision per transaction
-python3 evaluator.py --export-svg report.svg      # crisp, scalable artifact
+pip install -r requirements.txt
 ```
 
-Four metrics, computed only from the audit log — no figure is entered by hand:
+Python 3.11+. No API key needed — everything below runs offline against a
+deterministic stub decision tier.
 
-1. **Total revenue at risk** — the sum of every failed charge, split soft/hard.
-   LTV exposure is tracked separately, because the charge and the relationship
-   are different quantities.
-2. **Projected recovery** — the 60% / 20% assumptions applied to
-   `silent_retry` and `email_for_new_card`.
-3. **Actions blocked by stopping rules** — per rule, with the value held.
-4. **Exception list** — rows that failed processing: `UNPROCESSED` (never
-   parsed) and `DEGRADED` (adjudicated without model judgement).
-
-### Why the recovery figure says "projected", not "measured"
-
-It applies assumptions to actions taken. The execution layer is mocked, so not
-one charge has been re-presented to an issuer and no settlement data exists. A
-number derived from an assumption is a model output, and the first reviewer to
-ask *"measured how?"* would find nothing behind it.
-
-So the report makes the distinction impossible to miss: the projected column
-sits beside a `Measured` column reading `no data`, the assumed rate prints on
-every row that has one, and the assumptions panel states the provenance. When
-real settlement outcomes arrive they fill the `Measured` column and the two can
-finally be compared — which is the entire reason for keeping them apart now.
-
-Three further constraints keep the numbers defensible:
-
-* **Unmodelled actions contribute exactly zero.** Only two of six actions carry
-  a rate, so the projection is a floor over a subset, not a forecast.
-  `$14,395.82` of gross exposure is *excluded* rather than estimated.
-* **Blocks are split by basis.** A retry on a hard decline is *provably* futile
-  — the taxonomy guarantees failure — so preventing it is a demonstrable
-  saving. Halting outreach after three attempts is a policy choice whose
-  correctness this data cannot prove, and it is labelled `policy choice`
-  instead of being folded into the same total.
-* **Write-offs are never recovery.** `halt_and_churn` abandons its receivable;
-  that money stays in revenue at risk and contributes nothing to the projection.
-
-The hash chain is verified before any figure is printed. A broken chain renders
-a full-width banner (*"These figures are derived from a log that cannot be
-trusted. Do not report them."*) and exits non-zero, because a report is only as
-trustworthy as the log beneath it.
-
-## QA suite
+### Run the demo
 
 ```bash
-python3 generate_stress_data.py            # writes data/stress_test.csv + manifest
-python3 -m pytest tests/ -q                # 277 tests
-python3 -m pytest tests/test_suite.py -q   # guardrails, corpus, resilience only
-python3 batch_runner.py --input data/stress_test.csv --lenient --offline
+python3 demo.py
 ```
 
-### Guardrail invariants
+Live-updating table with four status badges, then the executive ROI scorecard.
 
-The suite asserts the properties that must hold on *every* input, not just
-representative cases: no hard decline in the taxonomy can produce a retry
-action or reach the model (asserted with a spy client that records calls); the
-fatigue ceiling fires at exactly `>= 3` with the whole 0–5 curve pinned so an
-off-by-one anywhere fails; and escalation requires both inequalities to be
-strict on both axes.
+| Badge | Meaning |
+| --- | --- |
+| `[LLM RECOVERED]` | the model chose a recovery action — rows *routed to* recovery, not money collected |
+| `[POLICY BLOCKED]` | a stopping rule settled it; no LLM call was made |
+| `[ESCALATED]` | handed to a person on purpose |
+| `[FAILED/EXCEPTION]` | unparseable, or decided with no model judgement |
 
-### Unknown decline codes
+```bash
+python3 demo.py --input data/stress_test.csv   # all four badges
+python3 demo.py --delay 0                      # skip presentation pacing
+python3 demo.py --width 104 --export-svg demo.svg
+python3 demo.py --live                         # real Claude API (needs credentials)
+```
 
-Processors add codes without notice and disagree on spelling. Three changes
-came out of the QA pass:
+### Run the tests
 
-* **`DeclineType.UNKNOWN`** — a code absent from the taxonomy is neither soft
-  nor hard. Guessing soft retries a possibly stolen card; guessing hard tells a
-  customer with a good card that it is dead. It routes to a human.
-* **`unknown_decline_quarantine`** runs *first* in the rule order and returns
-  `halt_for_manual_review`. An unclassifiable code must not be routed by any
-  rule that assumes it knows whether the credential is alive.
-* **`DECLINE_CODE_ALIASES`** resolves other processors' spellings
-  (`card_expired` → `expired_card`, `account_closed` → `invalid_account`,
-  `do_not_honour` → `do_not_honor`) so a known code in disguise is normalised
-  rather than quarantined.
+```bash
+python3 -m pytest tests/ -q                # 286 tests
+python3 -m pytest tests/test_suite.py -q   # guardrails, corpus, resilience
+```
 
-`FailedTransaction.from_raw()` applies this leniently and preserves the
-gateway's original string in `raw_decline_code`; `batch_runner --lenient`
-enables it. Strict construction still rejects unknown codes outright, so the
-choice is explicit rather than silently permissive.
+### The rest of the pipeline
 
-### Adversarial corpus
+```bash
+python3 data_generator.py                    # regenerate failed_payments.csv
+python3 generate_stress_data.py              # regenerate the adversarial corpus
+python3 batch_runner.py --offline --lenient  # batch + audit trail
+python3 evaluator.py                         # ROI dashboard
+python3 evaluator.py --export-svg report.svg # scalable artifact
+python3 audit.py audit/recovery_audit.jsonl  # verify the hash chain
+```
 
-`data/stress_test.csv` is 25 hostile rows across four categories — malformed
-amounts (`$0.00`, `-$50.00`, `NaN`, `Infinity`, `1E999`, `$49.00`, `1,299.00`),
-missing fields, unknown/novel codes, and extreme-but-valid outliers. Each
-declares an expected disposition in `stress_test.manifest.json`, and the suite
-asserts every row against it in both ingestion modes:
+### Going live
 
-| Disposition | Rows | Meaning |
-| --- | --- | --- |
-| `rejected` | 15 | Must fail validation and be logged as `ingest_failure` |
-| `quarantined` | 4 | Parses under `--lenient`, then halts for manual review |
-| `normalised` | 3 | Code is a known one in disguise; resolved, then adjudicated |
-| `adjudicated` | 3 | Hostile but valid — must be processed, not dropped |
+Set `ANTHROPIC_API_KEY` (or run `ant auth login`) and drop `--offline` /
+add `--live`. The model is `claude-opus-5` at `effort: low`, appropriate for
+per-transaction triage. Policy-resolved rows never construct an API client, so a
+queue settled entirely by guardrails needs no credentials at all.
 
-A corpus that only proves "it didn't crash" proves very little. The strongest
-assertion is that no row dispositioned `rejected` or `quarantined` ever
-produces a retry action.
+### Ingestion modes
 
-### Resilience
-
-Real Anthropic SDK exception instances — `APITimeoutError`, `RateLimitError`,
-`InternalServerError`, `APIConnectionError`, `AuthenticationError`,
-`NotFoundError` — plus unexpected client bugs are driven through the live code
-path. Every one degrades to **`HALT_FOR_MANUAL_REVIEW`**, the safe deterministic
-default, with the failure cause recorded and the batch completing.
-
-`halt_for_manual_review` replaced `delay_retry` as the fallback because a
-degraded row has had *no* judgement applied to it. Guessing an action — even a
-mild one — would put an unreviewed decision into the same audit trail as
-reviewed ones. Stopping and handing the row to a person keeps that distinction
-visible and costs only latency. The suite also asserts the safe default never
-retries, discounts, or churns, and that it has a registered executor.
+`--lenient` normalises decline codes (case, whitespace, known gateway synonyms)
+and quarantines unrecognised ones as `unknown_decline`, which the policy engine
+halts for manual review. Without it an unknown code is an ingest failure and the
+row is never adjudicated. Lenient is the better default in production — the
+row's money enters revenue-at-risk instead of vanishing into an exception queue,
+with the same human-review outcome — but it stays opt-in so the choice is
+explicit.
