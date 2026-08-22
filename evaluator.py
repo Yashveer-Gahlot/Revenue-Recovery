@@ -480,7 +480,7 @@ def _recovery_table(ev: Evaluation) -> Table:
         "halt_for_manual_review": "policy/fallback",
         "silent_retry": "llm",
         "send_discount": "llm",
-        "delay_retry": "llm",
+        "schedule_mandate_retry": "llm",
     }
     for roll in ev.rolls:
         if roll.modelled:

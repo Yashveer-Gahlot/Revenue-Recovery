@@ -248,6 +248,27 @@ def _scorecard(evaluation, report: BatchReport, state: DemoRun, chain) -> Panel:
             style="yellow",
         ),
     )
+    promises = report.by_status.get("PROMISE_TO_PAY_PENDING", 0)
+    if report.by_retry_strategy:
+        facts.add_row(
+            "Mandate retries",
+            Text(
+                ", ".join(
+                    f"{n}x {s.replace('_', ' ').lower()}"
+                    for s, n in report.by_retry_strategy.most_common()
+                ),
+                style="dim",
+            ),
+        )
+    if promises:
+        facts.add_row(
+            "Promise to pay",
+            Text(
+                f"{promises} account(s) PROMISE_TO_PAY_PENDING -- outreach secured a "
+                "future payment date, so dunning is suspended until it passes",
+                style="magenta",
+            ),
+        )
     facts.add_row(
         "Written off",
         Text(f"{_fmt(evaluation.written_off)} abandoned by halt_and_churn, never counted as recovery",
@@ -352,7 +373,7 @@ def main(argv: list[str] | None = None) -> int:
                     (f"{len(rows)} rows", "white"), ("  |  ", "dim"),
                     (f"{args.workers} workers", "white"), ("  |  ", "dim"),
                     (mode, "white"), ("  |  ", "dim"),
-                    (str(args.input), "dim"),
+                    ("recovery · root cause · mandate retry", "dim"),
                 )
             ),
         ),

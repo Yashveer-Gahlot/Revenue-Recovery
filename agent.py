@@ -54,6 +54,8 @@ import threading
 import time
 from collections import Counter
 from dataclasses import dataclass, field
+from datetime import date, datetime, timedelta, timezone
+from datetime import time as clock_time  # aliased: `time` is the stdlib module here
 from decimal import Decimal
 from enum import Enum
 from pathlib import Path
@@ -61,6 +63,7 @@ from typing import Callable, Iterable, Mapping, Optional, Protocol, Sequence
 
 from models import (
     LLM_ELIGIBLE_ACTIONS,
+    DeclineRootCause,
     DeclineType,
     FailedTransaction,
     LLMAction,
@@ -68,15 +71,24 @@ from models import (
     LLMRecoveryProposal,
     RecoveryAction,
     RecoveryDecision,
+    RetrySchedule,
+    RetryStrategy,
 )
 
 logger = logging.getLogger("revenue_recovery.agent")
+
+#: The reference date the promise-to-pay rule compares against. PolicyEngine
+#: swaps it for the batch's ``as_of`` during evaluation so every row in a run
+#: is judged against one instant rather than drifting across a long batch.
+_TODAY: "Callable[[], date]" = lambda: datetime.now(timezone.utc).date()
 
 DEFAULT_MODEL = "claude-opus-5"
 DEFAULT_MAX_TOKENS = 4096
 DEFAULT_EFFORT = "low"  # per-transaction triage; not a reasoning-heavy task
 
 __all__ = [
+    "MandateNotRetryable",
+    "MandateRetrySequencer",
     "PolicyThresholds",
     "PolicyRule",
     "PolicyVerdict",
@@ -97,6 +109,156 @@ __all__ = [
 # ===========================================================================
 # Policy engine -- hardcoded stopping rules, evaluated before any LLM call
 # ===========================================================================
+
+
+class MandateNotRetryable(ValueError):
+    """Raised when a root cause admits no retry window at all."""
+
+
+#: Root causes for which re-presenting the same mandate can never work. They
+#: are stopped by policy long before the sequencer sees them; the set exists so
+#: that a misconfiguration surfaces as a refusal rather than a scheduled retry
+#: against a dead credential.
+NON_RETRYABLE_CAUSES = frozenset(
+    {
+        DeclineRootCause.MANDATE_EXPIRED,
+        DeclineRootCause.MANDATE_REVOKED,
+        DeclineRootCause.CREDENTIAL_COMPROMISED,
+        DeclineRootCause.ACCOUNT_CLOSED,
+        DeclineRootCause.UNKNOWN,
+    }
+)
+
+
+@dataclass(frozen=True)
+class MandateRetrySequencer:
+    """Computes *when* to re-present a mandate, from the decline's root cause.
+
+    Recoverability decides whether to retry; the root cause decides when. The
+    three windows differ by orders of magnitude and getting them wrong is
+    expensive in both directions -- retrying an empty account on the same day
+    earns a second decline and a second interchange fee, while waiting two
+    weeks on a gateway blip loses revenue that was recoverable in minutes.
+
+    ==============================  ==========================================
+    Root cause                      Window
+    ==============================  ==========================================
+    ``PROCESSING_ERROR``            immediate -- our side glitched, re-present
+    ``ISSUER_DOWNTIME``             short cooling period; the issuer is down
+    ``ISSUER_POLICY_DECLINE``       one-day cooling period
+    ``VELOCITY_LIMIT_EXCEEDED``     one-day cooling period; limits reset
+    ``INSUFFICIENT_BALANCE``        next payday boundary at 09:00
+    ``USER_AUTHENTICATION_FAILED``  authentication window, for the customer
+    ==============================  ==========================================
+
+    A live customer promise overrides all of them: if outreach secured a date,
+    that date is the window, because re-presenting earlier breaks the agreement
+    the outreach just bought.
+    """
+
+    #: Days of the month payroll typically lands on.
+    salary_days: tuple[int, ...] = (1, 15)
+    #: Hour of day (UTC) to re-present on a date-aligned window. Morning
+    #: re-presentment gives same-day retries room before the account is spent.
+    retry_hour: int = 9
+    issuer_downtime_hours: int = 6
+    policy_decline_hours: int = 24
+    velocity_cooling_hours: int = 24
+    authentication_window_hours: int = 48
+
+    def sequence(self, transaction: FailedTransaction, as_of: datetime) -> RetrySchedule:
+        """Compute the next retry window for one transaction."""
+        as_of = as_of.astimezone(timezone.utc)
+        attempt = min(transaction.contact_attempts + 1, 21)
+
+        if transaction.has_live_promise(as_of.date()):
+            promised = transaction.promised_payment_date
+            assert promised is not None  # narrowed by has_live_promise
+            scheduled = max(self._at_retry_hour(promised), as_of)
+            return RetrySchedule(
+                strategy=RetryStrategy.CUSTOMER_PROMISED_DATE,
+                computed_at=as_of,
+                scheduled_for=scheduled,
+                attempt_number=attempt,
+                basis=(
+                    f"Customer promised payment on {promised.isoformat()}; re-presenting "
+                    f"at {self.retry_hour:02d}:00 UTC that day. Retrying earlier would "
+                    "break the agreement the outreach secured."
+                ),
+            )
+
+        cause = transaction.decline_root_cause
+        if cause in NON_RETRYABLE_CAUSES:
+            raise MandateNotRetryable(
+                f"root cause {cause.value} admits no retry window; the mandate "
+                "cannot be re-presented as-is"
+            )
+
+        if cause is DeclineRootCause.INSUFFICIENT_BALANCE:
+            scheduled = self._next_salary_datetime(as_of)
+            return RetrySchedule(
+                strategy=RetryStrategy.POST_SALARY_WINDOW,
+                computed_at=as_of,
+                scheduled_for=scheduled,
+                attempt_number=attempt,
+                basis=(
+                    f"Balance was short, so the account needs funding before a retry "
+                    f"can clear. Next payday boundary is day {scheduled.day} at "
+                    f"{self.retry_hour:02d}:00 UTC "
+                    f"({(scheduled - as_of).days}d out)."
+                ),
+            )
+
+        hours, strategy, why = {
+            DeclineRootCause.PROCESSING_ERROR: (
+                0, RetryStrategy.IMMEDIATE,
+                "Gateway-side processing error with no issuer involvement; the "
+                "mandate is intact, so re-present immediately.",
+            ),
+            DeclineRootCause.ISSUER_DOWNTIME: (
+                self.issuer_downtime_hours, RetryStrategy.COOLING_PERIOD,
+                "Issuer was unreachable. Outages typically clear within hours, so "
+                "a short cooling period beats both an instant retry and a long wait.",
+            ),
+            DeclineRootCause.ISSUER_POLICY_DECLINE: (
+                self.policy_decline_hours, RetryStrategy.COOLING_PERIOD,
+                "Issuer declined on policy rather than funds. These often clear on "
+                "the next day's risk window.",
+            ),
+            DeclineRootCause.VELOCITY_LIMIT_EXCEEDED: (
+                self.velocity_cooling_hours, RetryStrategy.COOLING_PERIOD,
+                "Card velocity limit hit. Limits reset on a daily cycle, so retrying "
+                "sooner is guaranteed to be declined again.",
+            ),
+            DeclineRootCause.USER_AUTHENTICATION_FAILED: (
+                self.authentication_window_hours, RetryStrategy.POST_AUTHENTICATION_WINDOW,
+                "Requires the customer to complete authentication. The window gives "
+                "outreach time to land before the mandate is re-presented.",
+            ),
+        }[cause]
+
+        return RetrySchedule(
+            strategy=strategy,
+            computed_at=as_of,
+            scheduled_for=as_of + timedelta(hours=hours),
+            attempt_number=attempt,
+            basis=f"{why} Backoff: {hours}h.",
+        )
+
+    def _at_retry_hour(self, day: date) -> datetime:
+        return datetime.combine(day, clock_time(self.retry_hour), tzinfo=timezone.utc)
+
+    def _next_salary_datetime(self, as_of: datetime) -> datetime:
+        """The next payroll boundary strictly after ``as_of``."""
+        for offset in range(0, 40):
+            candidate_day = (as_of + timedelta(days=offset)).date()
+            if candidate_day.day in self.salary_days:
+                candidate = self._at_retry_hour(candidate_day)
+                if candidate > as_of:
+                    return candidate
+        raise MandateNotRetryable(  # pragma: no cover - unreachable for sane salary_days
+            f"no payday boundary found within 40 days of {as_of.isoformat()}"
+        )
 
 
 @dataclass(frozen=True)
@@ -130,6 +292,10 @@ class PolicyRule:
     escalated_to_human: bool
     matches: Callable[[FailedTransaction, PolicyThresholds], bool]
     explain: Callable[[FailedTransaction, PolicyThresholds], str]
+    #: Builds the retry window for rules whose action schedules one. Only
+    #: SCHEDULE_MANDATE_RETRY rules set this; the decision model rejects a
+    #: schedule attached to any other action.
+    schedule: Optional[Callable[[FailedTransaction, datetime], RetrySchedule]] = None
 
 
 @dataclass(frozen=True)
@@ -174,6 +340,26 @@ def _rule_hard_decline() -> PolicyRule:
             f"payment method is the only path to recovery. "
             f"${txn.customer_ltv:,.2f} LTV at risk on a ${txn.amount:,.2f} charge."
         ),
+    )
+
+
+def _rule_promise_to_pay(sequencer: MandateRetrySequencer | None = None) -> PolicyRule:
+    seq = sequencer or MandateRetrySequencer()
+    return PolicyRule(
+        name="promise_to_pay_outstanding",
+        action=RecoveryAction.SCHEDULE_MANDATE_RETRY,
+        escalated_to_human=False,
+        matches=lambda txn, _: txn.has_live_promise(_TODAY()),
+        explain=lambda txn, _: (
+            f"Outreach secured a promise to pay on "
+            f"{txn.promised_payment_date.isoformat() if txn.promised_payment_date else 'an agreed date'}, "
+            f"which has not yet passed. Automated dunning is suspended and the "
+            f"mandate is scheduled for that date: contacting or re-presenting "
+            f"earlier breaks the agreement the outreach just bought, and is the "
+            f"single most avoidable way to turn a recoverable account into a "
+            f"complaint. ${txn.amount:,.2f} charge, ${txn.customer_ltv:,.2f} LTV."
+        ),
+        schedule=seq.sequence,
     )
 
 
@@ -243,14 +429,17 @@ class PolicyEngine:
         self,
         thresholds: PolicyThresholds | None = None,
         rules: Sequence[PolicyRule] | None = None,
+        sequencer: MandateRetrySequencer | None = None,
     ) -> None:
         self.thresholds = thresholds or PolicyThresholds()
+        self.sequencer = sequencer or MandateRetrySequencer()
         self.rules: tuple[PolicyRule, ...] = tuple(
             rules
             if rules is not None
             else (
                 _rule_unknown_decline(),
                 _rule_hard_decline(),
+                _rule_promise_to_pay(self.sequencer),
                 _rule_contact_fatigue(),
                 _rule_high_value_aged(),
             )
@@ -270,10 +459,34 @@ class PolicyEngine:
                 "aging_days": self.thresholds.aging_days,
                 "high_value_ltv": str(self.thresholds.high_value_ltv),
             },
+            "retry_sequencer": {
+                "salary_days": list(self.sequencer.salary_days),
+                "retry_hour_utc": self.sequencer.retry_hour,
+                "issuer_downtime_hours": self.sequencer.issuer_downtime_hours,
+                "policy_decline_hours": self.sequencer.policy_decline_hours,
+                "velocity_cooling_hours": self.sequencer.velocity_cooling_hours,
+                "authentication_window_hours": self.sequencer.authentication_window_hours,
+            },
         }
 
-    def evaluate(self, transaction: FailedTransaction) -> PolicyVerdict:
-        """Return the first firing rule's decision, or an unhandled verdict."""
+    def evaluate(
+        self, transaction: FailedTransaction, as_of: datetime | None = None
+    ) -> PolicyVerdict:
+        """Return the first firing rule's decision, or an unhandled verdict.
+
+        ``as_of`` is the reference instant for any date-sensitive rule. It is
+        passed in rather than read from the clock so a long batch judges every
+        row against the same moment, and so tests are deterministic.
+        """
+        global _TODAY
+        as_of = (as_of or datetime.now(timezone.utc)).astimezone(timezone.utc)
+        previous, _TODAY = _TODAY, lambda: as_of.date()
+        try:
+            return self._evaluate(transaction, as_of)
+        finally:
+            _TODAY = previous
+
+    def _evaluate(self, transaction: FailedTransaction, as_of: datetime) -> PolicyVerdict:
         for rule in self.rules:
             if rule.matches(transaction, self.thresholds):
                 decision = RecoveryDecision(
@@ -282,6 +495,7 @@ class PolicyEngine:
                     rationale=f"[policy:{rule.name}] "
                     + rule.explain(transaction, self.thresholds),
                     escalated_to_human=rule.escalated_to_human,
+                    retry_schedule=rule.schedule(transaction, as_of) if rule.schedule else None,
                 )
                 logger.debug("policy rule %s fired for %s", rule.name, transaction.id)
                 return PolicyVerdict(decision=decision, rule_name=rule.name)
@@ -293,7 +507,9 @@ class PolicyEngine:
 # ===========================================================================
 
 SYSTEM_PROMPT = """\
-You are the discretionary tier of a subscription revenue-recovery system.
+You are the discretionary tier of a subscription revenue-recovery system that \
+handles failed-subscription recovery, root-cause analysis, and mandate retry \
+sequencing.
 
 A deterministic policy engine has already run and has NOT resolved this case. \
 That means the following are guaranteed true and must not be re-litigated:
@@ -306,10 +522,12 @@ Choose exactly one action:
 - silent_retry: re-present the card now with no customer contact. Best for very \
 recent failures and transient gateway/issuer errors, where the friction of \
 contacting the customer buys nothing.
-- delay_retry: wait for a better attempt window (a payday boundary, or a cooling \
-period after an issuer-side limit) and then re-present. Best for balance and \
-velocity problems where an immediate retry just earns a second decline and \
-another interchange fee.
+- schedule_mandate_retry: hand the mandate to the retry sequencer, which computes \
+a backoff window from the decline's root cause -- the next payday boundary for an \
+empty balance, a cooling period after an issuer limit, or an authentication \
+window. Best wherever an immediate retry would just earn a second decline and \
+another interchange fee. You choose the action; the window is computed \
+deterministically, so you do not need to reason about dates.
 - send_discount: offer a one-time discount to convert the payment. This spends \
 real margin, so reserve it for accounts whose lifetime value justifies the \
 concession or that show genuine churn risk -- not as a default sweetener.
@@ -345,6 +563,7 @@ def render_transaction(transaction: FailedTransaction) -> str:
         f"- days_overdue: {transaction.days_overdue}\n"
         f"- contact_attempts: {transaction.contact_attempts}\n"
         f"- customer_ltv: ${transaction.customer_ltv:,.2f}\n"
+        f"- root_cause: {transaction.decline_root_cause.value}\n"
         f"- ltv_to_amount_ratio: {transaction.ltv_to_amount_ratio:.1f}x"
     )
 
@@ -524,7 +743,7 @@ class StubDecisionClient:
                 ),
             )
         return LLMRecoveryProposal(
-            action=LLMAction.DELAY_RETRY,
+            action=LLMAction.SCHEDULE_MANDATE_RETRY,
             confidence=LLMConfidence.MEDIUM,
             rationale=(
                 f"[stub] {code} after {transaction.days_overdue} days suggests a "
@@ -588,10 +807,18 @@ class RecoveryAgent:
                 self._decision_client = AnthropicDecisionClient()
             return self._decision_client
 
-    def adjudicate(self, transaction: FailedTransaction) -> AgentOutcome:
-        """Decide one transaction and report which tier decided it."""
+    def adjudicate(
+        self, transaction: FailedTransaction, as_of: datetime | None = None
+    ) -> AgentOutcome:
+        """Decide one transaction and report which tier decided it.
+
+        ``as_of`` anchors every date-sensitive rule and every computed retry
+        window, so a batch that takes minutes to drain still judges all of its
+        rows against one instant.
+        """
+        as_of = (as_of or datetime.now(timezone.utc)).astimezone(timezone.utc)
         snapshot = self.policy.snapshot()
-        verdict = self.policy.evaluate(transaction)
+        verdict = self.policy.evaluate(transaction, as_of)
         if verdict.handled:
             assert verdict.decision is not None  # narrowed by .handled
             return AgentOutcome(
@@ -657,6 +884,20 @@ class RecoveryAgent:
                 transaction, f"model returned ineligible action {action.value}", snapshot
             )
 
+        # The model picks the action; the window is computed deterministically
+        # from the root cause. Dates are exactly the kind of arithmetic a model
+        # should not be doing, and a wrong one silently re-presents at the worst
+        # possible moment.
+        schedule = None
+        if action is RecoveryAction.SCHEDULE_MANDATE_RETRY:
+            try:
+                schedule = self.policy.sequencer.sequence(transaction, as_of)
+            except MandateNotRetryable as exc:
+                logger.warning("sequencer refused a retry for %s: %s", transaction.id, exc)
+                return self.fallback_outcome(
+                    transaction, f"mandate not retryable: {exc}", snapshot
+                )
+
         return AgentOutcome(
             transaction=transaction,
             decision=RecoveryDecision(
@@ -664,6 +905,7 @@ class RecoveryAgent:
                 action_taken=action,
                 rationale=f"[llm] {proposal.rationale}",
                 escalated_to_human=False,
+                retry_schedule=schedule,
             ),
             source=DecisionSource.LLM,
             envelope=envelope,
@@ -706,13 +948,22 @@ class RecoveryAgent:
             policy_snapshot=dict(snapshot or {}),
         )
 
-    def decide(self, transaction: FailedTransaction) -> RecoveryDecision:
+    def decide(
+        self, transaction: FailedTransaction, as_of: datetime | None = None
+    ) -> RecoveryDecision:
         """Decide one transaction."""
-        return self.adjudicate(transaction).decision
+        return self.adjudicate(transaction, as_of).decision
 
-    def decide_many(self, transactions: Iterable[FailedTransaction]) -> list[AgentOutcome]:
-        """Adjudicate a batch, preserving input order."""
-        return [self.adjudicate(txn) for txn in transactions]
+    def decide_many(
+        self, transactions: Iterable[FailedTransaction], as_of: datetime | None = None
+    ) -> list[AgentOutcome]:
+        """Adjudicate a batch, preserving input order.
+
+        A single ``as_of`` is resolved once and shared, so the batch is judged
+        against one instant instead of drifting as it runs.
+        """
+        as_of = (as_of or datetime.now(timezone.utc)).astimezone(timezone.utc)
+        return [self.adjudicate(txn, as_of) for txn in transactions]
 
 
 # ===========================================================================
@@ -783,12 +1034,16 @@ def _mock_send_discount(txn: FailedTransaction, decision: RecoveryDecision) -> s
     )
 
 
-def _mock_delay_retry(txn: FailedTransaction, decision: RecoveryDecision) -> str:
-    """MOCK: schedule the retry for the next favourable attempt window."""
-    delay_days = 3 if txn.days_overdue < 7 else 5
+def _mock_schedule_mandate_retry(txn: FailedTransaction, decision: RecoveryDecision) -> str:
+    """MOCK: hand the mandate to the retry sequencer's computed window."""
+    schedule = decision.retry_schedule
+    assert schedule is not None  # enforced by RecoveryDecision's validator
     return (
-        f"scheduled retry of ${txn.amount:,.2f} for {txn.id} in {delay_days} days "
-        "(next payday window)"
+        f"queued mandate re-presentment of ${txn.amount:,.2f} for {txn.id} at "
+        f"{schedule.scheduled_for.isoformat()} "
+        f"(strategy={schedule.strategy.value}, +{schedule.backoff_hours}h, "
+        f"attempt #{schedule.attempt_number}, root cause "
+        f"{txn.decline_root_cause.value})"
     )
 
 
@@ -801,7 +1056,7 @@ EXECUTORS: Mapping[RecoveryAction, Callable[[FailedTransaction, RecoveryDecision
     RecoveryAction.HALT_FOR_MANUAL_REVIEW: _mock_halt_for_manual_review,
     RecoveryAction.SILENT_RETRY: _mock_silent_retry,
     RecoveryAction.SEND_DISCOUNT: _mock_send_discount,
-    RecoveryAction.DELAY_RETRY: _mock_delay_retry,
+    RecoveryAction.SCHEDULE_MANDATE_RETRY: _mock_schedule_mandate_retry,
 }
 
 _unmapped = set(RecoveryAction) - set(EXECUTORS)

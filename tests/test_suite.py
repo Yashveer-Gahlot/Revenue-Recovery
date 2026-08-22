@@ -29,6 +29,7 @@ from types import SimpleNamespace
 
 import httpx
 import pytest
+from pydantic import ValidationError
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -102,6 +103,15 @@ class SpyClient:
         return ProposalEnvelope(proposal=proposal, raw_json=proposal.model_dump_json())
 
 
+def adjudicate_at(transaction, client=None, as_of=None):
+    """Adjudicate against a fixed instant, for date-sensitive assertions."""
+    spy = client or SpyClient()
+    from datetime import datetime as _d, timezone as _z
+    return RecoveryAgent(decision_client=spy).adjudicate(
+        transaction, as_of or _d(2026, 8, 22, 14, 30, tzinfo=_z.utc)
+    ), spy
+
+
 def adjudicate(transaction, client=None):
     spy = client or SpyClient()
     return RecoveryAgent(decision_client=spy).adjudicate(transaction), spy
@@ -157,7 +167,7 @@ class TestHardDeclinesNeverReachTheModel:
 
     def test_no_hard_decline_can_produce_a_retry_action(self) -> None:
         """The property that actually matters, asserted across the whole set."""
-        retry_actions = {RecoveryAction.SILENT_RETRY, RecoveryAction.DELAY_RETRY}
+        retry_actions = {RecoveryAction.SILENT_RETRY, RecoveryAction.SCHEDULE_MANDATE_RETRY}
         for code in HARD_DECLINE_CODES:
             outcome, _ = adjudicate(txn(decline_code=code))
             assert outcome.decision.action_taken not in retry_actions
@@ -408,7 +418,7 @@ class TestAdversarialCorpus:
         spelling normalises to a known code, and retrying it is then correct --
         that is what normalisation is for.
         """
-        retries = {RecoveryAction.SILENT_RETRY.value, RecoveryAction.DELAY_RETRY.value}
+        retries = {RecoveryAction.SILENT_RETRY.value, RecoveryAction.SCHEDULE_MANDATE_RETRY.value}
         for index, case in enumerate(STRESS_CASES, start=1):
             if case.disposition in {REJECTED, QUARANTINED}:
                 action, _ = lenient_run[index]
@@ -419,7 +429,7 @@ class TestAdversarialCorpus:
 
     def test_normalised_hard_declines_are_still_never_retried(self, lenient_run) -> None:
         """Normalisation resolves the spelling; it must not soften the verdict."""
-        retries = {RecoveryAction.SILENT_RETRY.value, RecoveryAction.DELAY_RETRY.value}
+        retries = {RecoveryAction.SILENT_RETRY.value, RecoveryAction.SCHEDULE_MANDATE_RETRY.value}
         for index, case in enumerate(STRESS_CASES, start=1):
             if case.disposition is not NORMALISED:
                 continue
@@ -576,7 +586,7 @@ class TestAgentDegradesSafely:
         action = agent.decide(txn()).action_taken
         assert action not in {
             RecoveryAction.SILENT_RETRY,
-            RecoveryAction.DELAY_RETRY,
+            RecoveryAction.SCHEDULE_MANDATE_RETRY,
             RecoveryAction.SEND_DISCOUNT,
             RecoveryAction.HALT_AND_CHURN,
         }
@@ -770,3 +780,324 @@ class TestDemoBadges:
         assert sum(state.counts.values()) == 4
         assert state.at_risk == Decimal("100.00")
         assert len(state.rows) == 4
+
+
+# ===========================================================================
+# 5. Hackathon capabilities: root cause, retry sequencing, promise-to-pay
+# ===========================================================================
+
+from datetime import date as _date, datetime as _dt, timedelta as _td, timezone as _tz  # noqa: E402
+
+from agent import (  # noqa: E402
+    NON_RETRYABLE_CAUSES,
+    MandateNotRetryable,
+    MandateRetrySequencer,
+)
+from models import (  # noqa: E402
+    DECLINE_ROOT_CAUSE,
+    DeclineRootCause,
+    RecoveryDecision,
+    RecoveryStatus,
+    RetrySchedule,
+    RetryStrategy,
+)
+
+AS_OF = _dt(2026, 8, 22, 14, 30, tzinfo=_tz.utc)  # a Saturday, mid-month
+
+
+class TestRootCauseMapping:
+    """Every decline code must classify on the root-cause axis too."""
+
+    def test_every_decline_code_has_a_root_cause(self) -> None:
+        assert set(DECLINE_ROOT_CAUSE) == set(DeclineCode)
+
+    @pytest.mark.parametrize(
+        "code, expected",
+        [
+            (DeclineCode.INSUFFICIENT_FUNDS, DeclineRootCause.INSUFFICIENT_BALANCE),
+            (DeclineCode.ISSUER_NOT_AVAILABLE, DeclineRootCause.ISSUER_DOWNTIME),
+            (DeclineCode.TRY_AGAIN_LATER, DeclineRootCause.ISSUER_DOWNTIME),
+            (DeclineCode.EXPIRED_CARD, DeclineRootCause.MANDATE_EXPIRED),
+            (DeclineCode.REVOKED_AUTHORIZATION, DeclineRootCause.MANDATE_REVOKED),
+            (DeclineCode.AUTHENTICATION_REQUIRED, DeclineRootCause.USER_AUTHENTICATION_FAILED),
+            (DeclineCode.STOLEN_CARD, DeclineRootCause.CREDENTIAL_COMPROMISED),
+            (DeclineCode.INVALID_ACCOUNT, DeclineRootCause.ACCOUNT_CLOSED),
+            (DeclineCode.UNKNOWN, DeclineRootCause.UNKNOWN),
+        ],
+    )
+    def test_named_mappings(self, code, expected) -> None:
+        assert txn(decline_code=code).decline_root_cause is expected
+
+    def test_root_cause_is_orthogonal_to_recoverability(self) -> None:
+        """Soft/hard and root cause answer different questions."""
+        soft_causes = {txn(decline_code=c).decline_root_cause for c in SOFT_DECLINE_CODES}
+        hard_causes = {txn(decline_code=c).decline_root_cause for c in HARD_DECLINE_CODES}
+        assert soft_causes and hard_causes
+        assert not soft_causes & hard_causes, "a cause must not straddle both classes"
+
+    def test_root_cause_reaches_the_audit_record(self, tmp_path: Path) -> None:
+        log = tmp_path / "audit.jsonl"
+        with AuditLogger(log, fsync=False) as audit:
+            audit.log(adjudicate(txn(decline_code=DeclineCode.ISSUER_NOT_AVAILABLE))[0], 1)
+        record = next(read_records(log))
+        assert record["root_cause_analysis"]["decline_root_cause"] == "ISSUER_DOWNTIME"
+        assert record["input"]["decline_root_cause"] == "ISSUER_DOWNTIME"
+
+
+class TestMandateRetrySequencer:
+    """Recoverability decides whether to retry; root cause decides when."""
+
+    seq = MandateRetrySequencer()
+
+    def test_empty_balance_waits_for_the_next_payday_at_0900(self) -> None:
+        schedule = self.seq.sequence(txn(decline_code=DeclineCode.INSUFFICIENT_FUNDS), AS_OF)
+        assert schedule.strategy is RetryStrategy.POST_SALARY_WINDOW
+        assert schedule.scheduled_for == _dt(2026, 9, 1, 9, 0, tzinfo=_tz.utc)
+        assert schedule.scheduled_for.day in self.seq.salary_days
+
+    @pytest.mark.parametrize(
+        "as_of, expected",
+        [
+            (_dt(2026, 8, 22, 14, 30, tzinfo=_tz.utc), _dt(2026, 9, 1, 9, 0, tzinfo=_tz.utc)),
+            (_dt(2026, 8, 3, 10, 0, tzinfo=_tz.utc), _dt(2026, 8, 15, 9, 0, tzinfo=_tz.utc)),
+            (_dt(2026, 8, 15, 8, 0, tzinfo=_tz.utc), _dt(2026, 8, 15, 9, 0, tzinfo=_tz.utc)),
+            (_dt(2026, 8, 15, 10, 0, tzinfo=_tz.utc), _dt(2026, 9, 1, 9, 0, tzinfo=_tz.utc)),
+        ],
+        ids=["mid_month", "before_15th", "on_15th_before_0900", "on_15th_after_0900"],
+    )
+    def test_payday_boundary_is_the_next_one_strictly_ahead(self, as_of, expected) -> None:
+        schedule = self.seq.sequence(txn(decline_code=DeclineCode.INSUFFICIENT_FUNDS), as_of)
+        assert schedule.scheduled_for == expected
+        assert schedule.scheduled_for > as_of
+
+    def test_processing_error_retries_immediately(self) -> None:
+        schedule = self.seq.sequence(txn(decline_code=DeclineCode.PROCESSING_ERROR), AS_OF)
+        assert schedule.strategy is RetryStrategy.IMMEDIATE
+        assert schedule.backoff_hours == 0.0
+
+    @pytest.mark.parametrize(
+        "code, strategy, hours",
+        [
+            (DeclineCode.ISSUER_NOT_AVAILABLE, RetryStrategy.COOLING_PERIOD, 6),
+            (DeclineCode.DO_NOT_HONOR, RetryStrategy.COOLING_PERIOD, 24),
+            (DeclineCode.CARD_VELOCITY_EXCEEDED, RetryStrategy.COOLING_PERIOD, 24),
+            (DeclineCode.AUTHENTICATION_REQUIRED, RetryStrategy.POST_AUTHENTICATION_WINDOW, 48),
+        ],
+    )
+    def test_cooling_windows_match_the_root_cause(self, code, strategy, hours) -> None:
+        schedule = self.seq.sequence(txn(decline_code=code), AS_OF)
+        assert schedule.strategy is strategy
+        assert schedule.backoff_hours == float(hours)
+
+    def test_immediate_and_payday_windows_differ_by_orders_of_magnitude(self) -> None:
+        """The contrast the sequencer exists to draw."""
+        now = self.seq.sequence(txn(decline_code=DeclineCode.PROCESSING_ERROR), AS_OF)
+        payday = self.seq.sequence(txn(decline_code=DeclineCode.INSUFFICIENT_FUNDS), AS_OF)
+        assert now.backoff_hours == 0.0
+        assert payday.backoff_hours > 200
+
+    @pytest.mark.parametrize("code", HARD_DECLINE_CODES, ids=lambda c: c.value)
+    def test_dead_mandates_are_refused_a_window(self, code) -> None:
+        assert txn(decline_code=code).decline_root_cause in NON_RETRYABLE_CAUSES
+        with pytest.raises(MandateNotRetryable):
+            self.seq.sequence(txn(decline_code=code), AS_OF)
+
+    def test_attempt_number_follows_the_contact_count(self) -> None:
+        schedule = self.seq.sequence(txn(contact_attempts=2), AS_OF)
+        assert schedule.attempt_number == 3
+
+    def test_window_is_never_in_the_past(self) -> None:
+        for code in SOFT_DECLINE_CODES:
+            schedule = self.seq.sequence(txn(decline_code=code), AS_OF)
+            assert schedule.scheduled_for >= schedule.computed_at
+
+    def test_schedule_records_its_own_reference_instant(self) -> None:
+        """An auditor must be able to re-derive the backoff a year later."""
+        schedule = self.seq.sequence(txn(), AS_OF)
+        assert schedule.computed_at == AS_OF
+        assert schedule.basis and len(schedule.basis) >= 10
+
+    def test_thresholds_are_configurable(self) -> None:
+        custom = MandateRetrySequencer(salary_days=(25,), retry_hour=6, velocity_cooling_hours=72)
+        payday = custom.sequence(txn(decline_code=DeclineCode.INSUFFICIENT_FUNDS), AS_OF)
+        assert payday.scheduled_for == _dt(2026, 8, 25, 6, 0, tzinfo=_tz.utc)
+        velocity = custom.sequence(txn(decline_code=DeclineCode.CARD_VELOCITY_EXCEEDED), AS_OF)
+        assert velocity.backoff_hours == 72.0
+
+    def test_naive_datetimes_are_refused(self) -> None:
+        """A naive instant means different moments in different places."""
+        with pytest.raises(Exception):
+            RetrySchedule(
+                strategy=RetryStrategy.IMMEDIATE,
+                computed_at=_dt(2026, 8, 22, 12, 0),
+                scheduled_for=_dt(2026, 8, 22, 12, 0),
+                attempt_number=1,
+                basis="a naive datetime should not validate",
+            )
+
+
+class TestScheduledRetryDecision:
+    def test_agent_attaches_a_window_to_a_model_chosen_retry(self) -> None:
+        outcome = RecoveryAgent(
+            decision_client=SpyClient(LLMAction.SCHEDULE_MANDATE_RETRY)
+        ).adjudicate(txn(decline_code=DeclineCode.INSUFFICIENT_FUNDS), AS_OF)
+        decision = outcome.decision
+        assert decision.action_taken is RecoveryAction.SCHEDULE_MANDATE_RETRY
+        assert decision.retry_schedule is not None
+        assert decision.retry_schedule.strategy is RetryStrategy.POST_SALARY_WINDOW
+        assert decision.status is RecoveryStatus.RETRY_SCHEDULED
+
+    def test_the_model_never_supplies_the_date(self) -> None:
+        """Dates are arithmetic; the model picks the action, code picks the window."""
+        assert "retry_schedule" not in LLMRecoveryProposal.model_fields
+        assert "scheduled_for" not in LLMRecoveryProposal.model_fields
+
+    def test_a_scheduled_retry_without_a_window_is_rejected(self) -> None:
+        with pytest.raises(ValidationError, match="requires a retry_schedule"):
+            RecoveryDecision(
+                transaction_id="txn_qa0000000010",
+                action_taken=RecoveryAction.SCHEDULE_MANDATE_RETRY,
+                rationale="a scheduled retry with no date to act on",
+            )
+
+    @pytest.mark.parametrize(
+        "action",
+        [RecoveryAction.HALT_AND_CHURN, RecoveryAction.SILENT_RETRY, RecoveryAction.SEND_DISCOUNT],
+    )
+    def test_a_window_on_a_non_scheduling_action_is_rejected(self, action) -> None:
+        schedule = MandateRetrySequencer().sequence(txn(), AS_OF)
+        with pytest.raises(ValidationError, match="only valid for schedule_mandate_retry"):
+            RecoveryDecision(
+                transaction_id="txn_qa0000000011",
+                action_taken=action,
+                rationale="a window on an action that never retries",
+                escalated_to_human=False,
+                retry_schedule=schedule,
+            )
+
+    def test_window_reaches_the_audit_record(self, tmp_path: Path) -> None:
+        log = tmp_path / "audit.jsonl"
+        agent = RecoveryAgent(decision_client=SpyClient(LLMAction.SCHEDULE_MANDATE_RETRY))
+        with AuditLogger(log, fsync=False) as audit:
+            audit.log(agent.adjudicate(txn(), AS_OF), 1)
+        block = next(read_records(log))["retry_sequencing"]
+        assert block["scheduled"] is True
+        assert block["strategy"] == RetryStrategy.POST_SALARY_WINDOW.value
+        assert block["scheduled_for"].startswith("2026-09-01T09:00")
+        assert block["backoff_hours"] > 0 and block["attempt_number"] >= 1
+        assert block["basis"]
+
+
+class TestPromiseToPay:
+    """Outreach that secured a payment date must suspend automated dunning."""
+
+    def promised(self, days_ahead: int, **kw):
+        return txn(promised_payment_date=(AS_OF.date() + _td(days=days_ahead)), **kw)
+
+    def test_a_live_promise_yields_promise_to_pay_pending(self) -> None:
+        outcome, spy = adjudicate_at(self.promised(6))
+        decision = outcome.decision
+        assert decision.status is RecoveryStatus.PROMISE_TO_PAY_PENDING
+        assert decision.action_taken is RecoveryAction.SCHEDULE_MANDATE_RETRY
+        assert outcome.rule_name == "promise_to_pay_outstanding"
+        assert spy.calls == [], "a promised account must not be handed to the model"
+
+    def test_the_retry_lands_on_the_promised_date(self) -> None:
+        outcome, _ = adjudicate_at(self.promised(6))
+        schedule = outcome.decision.retry_schedule
+        assert schedule is not None
+        assert schedule.strategy is RetryStrategy.CUSTOMER_PROMISED_DATE
+        assert schedule.scheduled_for.date() == AS_OF.date() + _td(days=6)
+        assert schedule.scheduled_for.hour == 9
+
+    def test_a_promise_dated_today_is_still_live(self) -> None:
+        """The customer has until the end of the day they named."""
+        outcome, _ = adjudicate_at(self.promised(0))
+        assert outcome.decision.status is RecoveryStatus.PROMISE_TO_PAY_PENDING
+
+    @pytest.mark.parametrize("days_ago", [1, 7, 30])
+    def test_a_broken_promise_does_not_hold_dunning(self, days_ago: int) -> None:
+        outcome, _ = adjudicate_at(self.promised(-days_ago, contact_attempts=4))
+        assert outcome.decision.status is not RecoveryStatus.PROMISE_TO_PAY_PENDING
+        assert outcome.rule_name == "contact_fatigue_exhausted"
+
+    def test_a_promise_outranks_fatigue_and_escalation(self) -> None:
+        """The false positive this rule exists to prevent."""
+        outcome, _ = adjudicate_at(
+            self.promised(5, contact_attempts=6, days_overdue=90, customer_ltv=Decimal("40000.00"))
+        )
+        assert outcome.decision.status is RecoveryStatus.PROMISE_TO_PAY_PENDING
+
+    def test_a_dead_card_still_outranks_a_promise(self) -> None:
+        """Re-presenting a stolen card on the promised date would just fail."""
+        outcome, _ = adjudicate_at(self.promised(5, decline_code=DeclineCode.STOLEN_CARD))
+        assert outcome.decision.action_taken is RecoveryAction.EMAIL_FOR_NEW_CARD
+        assert outcome.rule_name == "hard_decline_terminal"
+
+    def test_no_promise_field_means_business_as_usual(self) -> None:
+        outcome, _ = adjudicate_at(txn(contact_attempts=4))
+        assert outcome.decision.status is RecoveryStatus.CLOSED_CHURNED
+
+    def test_promise_status_reaches_the_audit_record(self, tmp_path: Path) -> None:
+        log = tmp_path / "audit.jsonl"
+        agent = RecoveryAgent(decision_client=SpyClient())
+        with AuditLogger(log, fsync=False) as audit:
+            audit.log(agent.adjudicate(self.promised(4), AS_OF), 1)
+        record = next(read_records(log))
+        assert record["recovery_status"] == "PROMISE_TO_PAY_PENDING"
+        assert record["retry_sequencing"]["strategy"] == "CUSTOMER_PROMISED_DATE"
+        assert "promise to pay" in record["confidence_rationale"].lower()
+
+
+class TestBatchIsAnchoredToOneInstant:
+    def test_every_row_is_judged_against_the_same_as_of(self, tmp_path: Path) -> None:
+        """A long batch must not drift across a day boundary mid-run."""
+        csv_path = tmp_path / "in.csv"
+        promised = (AS_OF.date() + _td(days=3)).isoformat()
+        with csv_path.open("w", newline="", encoding="utf-8") as handle:
+            writer = csv.writer(handle)
+            writer.writerow(FIELDNAMES + ["promised_payment_date"])
+            for i in range(6):
+                writer.writerow(
+                    [f"txn_anch{i:08d}", "49.00", "insufficient_funds", "3", "1", "250.00", promised]
+                )
+
+        log = tmp_path / "audit.jsonl"
+        agent = RecoveryAgent(decision_client=StubDecisionClient())
+        with AuditLogger(log, fsync=False) as audit:
+            report = run_batch(
+                list(iter_rows(csv_path)), agent, audit, workers=4, as_of=AS_OF
+            )
+
+        assert report.as_of == AS_OF
+        targets = {
+            r["retry_sequencing"]["scheduled_for"]
+            for r in read_records(log)
+            if r["event"] == "decision"
+        }
+        assert len(targets) == 1, "identical rows must get one identical window"
+        assert report.by_status["PROMISE_TO_PAY_PENDING"] == 6
+
+    @pytest.mark.parametrize("blank", ["", "   "])
+    def test_an_empty_promise_column_means_no_promise(self, blank: str) -> None:
+        """Optional CSV columns arrive as "", never as None."""
+        row = {
+            "id": "txn_qa0000000012", "amount": "49.00",
+            "decline_code": "insufficient_funds", "days_overdue": "3",
+            "contact_attempts": "0", "customer_ltv": "250.00",
+            "promised_payment_date": blank,
+        }
+        assert FailedTransaction.from_raw(row).promised_payment_date is None
+        assert FailedTransaction(**row).promised_payment_date is None
+
+    def test_the_shipped_fixture_round_trips(self) -> None:
+        """Guards the generator and the schema against drifting apart."""
+        fixture = Path(__file__).resolve().parents[1] / "data" / "failed_payments.csv"
+        if not fixture.exists():  # pragma: no cover - generated artefact
+            pytest.skip("fixture not generated")
+        with fixture.open(newline="", encoding="utf-8") as handle:
+            rows = list(csv.DictReader(handle))
+        parsed = [FailedTransaction.from_raw(r) for r in rows]
+        assert len(parsed) == len(rows) == 100
+        assert any(t.promised_payment_date for t in parsed), "fixture must cover promises"
+        assert any(t.promised_payment_date is None for t in parsed)

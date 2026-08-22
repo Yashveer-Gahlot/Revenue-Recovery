@@ -4,6 +4,14 @@
 Every adjudicated transaction produces exactly one JSONL record capturing:
 
 * ``input`` -- the full validated transaction as it entered the system.
+* ``root_cause_analysis`` -- the decline's recoverability class *and* its
+  ``decline_root_cause``, surfaced as its own block rather than left implicit
+  in the input dump, because "why did this fail?" is a question reviewers ask
+  directly and should not have to derive.
+* ``retry_sequencing`` -- the computed mandate-retry window: strategy, target
+  instant, backoff, and the basis for choosing it.
+* ``recovery_status`` -- where the account now stands, including
+  ``PROMISE_TO_PAY_PENDING`` when outreach secured a future payment date.
 * ``policy`` -- which rule fired (or that none did), plus the thresholds and
   rule ordering that were in force at decision time.
 * ``llm`` -- whether the model was called and, if so, its **exact JSON output**
@@ -49,6 +57,7 @@ from pathlib import Path
 from typing import Any, Iterator, Mapping, Optional
 
 from agent import AgentOutcome, DecisionSource
+from models import RecoveryDecision
 
 AUDIT_SCHEMA_VERSION = 1
 GENESIS_HASH = "0" * 64
@@ -84,6 +93,22 @@ def _hash_record(payload: Mapping[str, Any]) -> str:
 
 def _threshold(snapshot: Mapping[str, Any], key: str, default: Any) -> Any:
     return dict(snapshot.get("thresholds") or {}).get(key, default)
+
+
+def _retry_block(decision: RecoveryDecision) -> dict[str, Any]:
+    """The mandate-retry window, or an explicit statement that none was set."""
+    schedule = decision.retry_schedule
+    if schedule is None:
+        return {"scheduled": False}
+    return {
+        "scheduled": True,
+        "strategy": schedule.strategy.value,
+        "computed_at": schedule.computed_at.isoformat(),
+        "scheduled_for": schedule.scheduled_for.isoformat(),
+        "backoff_hours": schedule.backoff_hours,
+        "attempt_number": schedule.attempt_number,
+        "basis": schedule.basis,
+    }
 
 
 def build_confidence_rationale(outcome: AgentOutcome) -> str:
@@ -131,6 +156,12 @@ def build_confidence_rationale(outcome: AgentOutcome) -> str:
                 "and the agent's backstop prevented the model from being asked to "
                 "guess at it"
             )
+        elif rule == "promise_to_pay_outstanding":
+            basis = (
+                f"outreach secured a promise to pay on "
+                f"{txn.promised_payment_date.isoformat() if txn.promised_payment_date else 'an agreed date'}, "
+                f"which has not yet passed, so automated dunning is suspended"
+            )
         elif rule == "hard_decline_guard":
             basis = (
                 f"a configured rule set failed to stop a "
@@ -165,7 +196,8 @@ def build_confidence_rationale(outcome: AgentOutcome) -> str:
         f"{reported} (model self-reported). Proposed by {model} under a JSON schema "
         f"admitting only silent_retry, send_discount, or delay_retry, so no "
         f"policy-owned action was representable. Guardrails cleared before the call: "
-        f"decline is SOFT, contact_attempts={txn.contact_attempts} < {limit}, and NOT "
+        f"decline is SOFT with root cause {txn.decline_root_cause.value}, "
+        f"contact_attempts={txn.contact_attempts} < {limit}, and NOT "
         f"(days_overdue={txn.days_overdue} > {days} AND customer_ltv={txn.customer_ltv} "
         f"> {ltv}). Stated basis: "
         f"{proposal.rationale if proposal else 'unavailable'}"
@@ -292,6 +324,17 @@ class AuditLogger:
                 # decline_type / is_retryable are computed fields on the model,
                 # so the dump already carries the derived taxonomy.
                 "input": txn.model_dump(mode="json"),
+                # Root-cause analysis, promoted to its own block. The values are
+                # derived from the decline code, so they cannot drift from it.
+                "root_cause_analysis": {
+                    "decline_code": txn.decline_code.value,
+                    "raw_decline_code": txn.raw_decline_code,
+                    "decline_type": txn.decline_type.value,
+                    "decline_root_cause": txn.decline_root_cause.value,
+                    "is_retryable": txn.is_retryable,
+                },
+                "retry_sequencing": _retry_block(decision),
+                "recovery_status": decision.status.value if decision.status else None,
                 "policy": {
                     "rule_fired": outcome.rule_name,
                     "bypassed_llm": outcome.source is DecisionSource.POLICY,

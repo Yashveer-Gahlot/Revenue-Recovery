@@ -211,7 +211,7 @@ def test_results_are_independent_of_worker_count(tmp_path: Path, workers: int) -
 
     assert report.processed == 4
     assert dict(report.by_action) == {
-        "email_for_new_card": 1, "halt_and_churn": 1, "delay_retry": 2,
+        "email_for_new_card": 1, "halt_and_churn": 1, "schedule_mandate_retry": 2,
     }
     assert verify_chain(log_path).ok
 

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import sys
+from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path
 
@@ -20,6 +21,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from agent import (  # noqa: E402
     EXECUTORS,
     AnthropicDecisionClient,
+    MandateRetrySequencer,
     ProposalEnvelope,
     DecisionSource,
     LLMDecisionError,
@@ -40,6 +42,10 @@ from models import (  # noqa: E402
     RecoveryAction,
     RecoveryDecision,
 )
+
+
+#: Fixed reference instant, so every date-sensitive assertion is deterministic.
+_AS_OF = datetime(2026, 8, 22, 12, 0, tzinfo=timezone.utc)
 
 
 def txn(
@@ -301,12 +307,17 @@ def test_every_action_has_an_executor() -> None:
 @pytest.mark.parametrize("action", list(RecoveryAction), ids=lambda a: a.value)
 def test_execute_simulates_each_action(action: RecoveryAction) -> None:
     transaction = txn()
+    schedule = None
+    if action is RecoveryAction.SCHEDULE_MANDATE_RETRY:
+        # A scheduled retry is invalid without a window, so build a real one.
+        schedule = MandateRetrySequencer().sequence(transaction, _AS_OF)
     decision = RecoveryDecision(
         transaction_id=transaction.id,
         action_taken=action,
         rationale="exercising the mocked executor for this action",
         escalated_to_human=action
         in {RecoveryAction.ESCALATE_TO_SALES, RecoveryAction.HALT_FOR_MANUAL_REVIEW},
+        retry_schedule=schedule,
     )
     result = execute(decision, transaction)
     assert result.status == "simulated"

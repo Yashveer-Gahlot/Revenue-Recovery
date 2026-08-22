@@ -32,6 +32,7 @@ import csv
 import sys
 from collections import Counter
 from dataclasses import dataclass
+from datetime import date, timedelta
 from decimal import ROUND_HALF_UP, Decimal
 from pathlib import Path
 from random import Random
@@ -46,6 +47,8 @@ from models import (
 DEFAULT_ROWS = 100
 DEFAULT_SEED = 42
 DEFAULT_SOFT_RATIO = 0.70
+#: Share of soft declines carrying a promise to pay from prior outreach.
+DEFAULT_PROMISE_RATIO = 0.18
 DEFAULT_OUTPUT = Path("data") / "failed_payments.csv"
 
 
@@ -150,7 +153,12 @@ PROFILES: dict[DeclineCode, DeclineProfile] = {
     ),
 }
 
-_missing_profiles = set(DeclineCode) - set(PROFILES)
+#: DeclineCode.UNKNOWN is an ingestion sentinel for codes a gateway sent that
+#: the taxonomy does not define. It is never *generated*, so it needs no
+#: statistical profile -- but every real code still does.
+_UNGENERATED_CODES = frozenset({DeclineCode.UNKNOWN})
+
+_missing_profiles = set(DeclineCode) - set(PROFILES) - _UNGENERATED_CODES
 if _missing_profiles:  # pragma: no cover - guards developer error
     raise RuntimeError(
         "PROFILES is missing entries for: "
@@ -249,6 +257,8 @@ def generate_transactions(
     rows: int = DEFAULT_ROWS,
     seed: int = DEFAULT_SEED,
     soft_ratio: float = DEFAULT_SOFT_RATIO,
+    promise_ratio: float = DEFAULT_PROMISE_RATIO,
+    as_of: date | None = None,
 ) -> list[FailedTransaction]:
     """Generate a validated, reproducible population of failed transactions.
 
@@ -260,6 +270,13 @@ def generate_transactions(
         PRNG seed. The same seed always yields byte-identical output.
     soft_ratio:
         Target share of soft (actionable) declines, in ``[0, 1]``.
+    promise_ratio:
+        Share of soft declines where prior outreach secured a promise to pay.
+        Roughly half of those promises are dated in the past, so the fixture
+        exercises both an outstanding promise and a broken one.
+    as_of:
+        Reference date promises are generated around. Defaults to today, which
+        keeps a freshly generated fixture's promises live.
 
     Raises
     ------
@@ -270,6 +287,9 @@ def generate_transactions(
         raise ValueError("rows must be non-negative")
     if not 0.0 <= soft_ratio <= 1.0:
         raise ValueError("soft_ratio must be between 0 and 1 inclusive")
+    if not 0.0 <= promise_ratio <= 1.0:
+        raise ValueError("promise_ratio must be between 0 and 1 inclusive")
+    as_of = as_of or date.today()
 
     rng = Random(seed)
 
@@ -299,9 +319,30 @@ def generate_transactions(
                 days_overdue=days_overdue,
                 contact_attempts=_draw_contact_attempts(rng, profile, days_overdue),
                 customer_ltv=_draw_customer_ltv(rng, amount, profile),
+                promised_payment_date=_draw_promise(rng, code, promise_ratio, as_of),
             )
         )
     return transactions
+
+
+def _draw_promise(
+    rng: Random, code: DeclineCode, promise_ratio: float, as_of: date
+) -> date | None:
+    """Decide whether prior outreach secured a promise to pay, and for when.
+
+    Only soft declines get promises: there is nothing to promise on a card the
+    issuer has permanently refused. About half the promises land in the past so
+    the fixture covers the broken-promise path as well as the honoured one --
+    a corpus where every promise is live would never exercise the branch that
+    matters most.
+    """
+    if DECLINE_TAXONOMY[code] is not DeclineType.SOFT:
+        return None
+    if rng.random() >= promise_ratio:
+        return None
+    if rng.random() < 0.5:
+        return as_of + timedelta(days=rng.randint(1, 21))  # outstanding
+    return as_of - timedelta(days=rng.randint(1, 30))  # already broken
 
 
 def write_csv(transactions: list[FailedTransaction], output: Path) -> Path:
@@ -375,6 +416,10 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--rows", type=int, default=DEFAULT_ROWS, help="Number of rows to generate.")
     parser.add_argument("--seed", type=int, default=DEFAULT_SEED, help="PRNG seed for reproducibility.")
     parser.add_argument(
+        "--promise-ratio", type=float, default=DEFAULT_PROMISE_RATIO,
+        help="Share of soft declines carrying a promise to pay from prior outreach.",
+    )
+    parser.add_argument(
         "--soft-ratio",
         type=float,
         default=DEFAULT_SOFT_RATIO,
@@ -393,7 +438,10 @@ def main(argv: list[str] | None = None) -> int:
     args = _parse_args(argv)
     try:
         transactions = generate_transactions(
-            rows=args.rows, seed=args.seed, soft_ratio=args.soft_ratio
+            rows=args.rows,
+            seed=args.seed,
+            soft_ratio=args.soft_ratio,
+            promise_ratio=args.promise_ratio,
         )
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)

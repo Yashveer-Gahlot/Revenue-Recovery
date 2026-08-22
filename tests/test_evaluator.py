@@ -95,7 +95,7 @@ def test_projection_applies_the_stated_rates_and_nothing_else(full) -> None:
     assert full.projected_recovery == Decimal("100.00")
 
 
-@pytest.mark.parametrize("action", ["delay_retry", "halt_and_churn", "escalate_to_sales", "send_discount"])
+@pytest.mark.parametrize("action", ["schedule_mandate_retry", "halt_and_churn", "escalate_to_sales", "send_discount"])
 def test_unmodelled_actions_contribute_exactly_zero(full, action: str) -> None:
     roll = next(r for r in full.rolls if r.action == action)
     assert roll.assumed_rate is None

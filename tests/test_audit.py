@@ -86,9 +86,14 @@ def test_record_carries_every_required_section(log_path: Path) -> None:
     assert record["logged_at"].endswith("Z"), "timestamps must be UTC"
     # Input data, verbatim and complete.
     assert set(record["input"]) == {
-        "id", "amount", "decline_code", "raw_decline_code", "days_overdue",
-        "contact_attempts", "customer_ltv", "decline_type", "is_retryable",
+        "id", "amount", "decline_code", "raw_decline_code", "promised_payment_date",
+        "days_overdue", "contact_attempts", "customer_ltv", "decline_type",
+        "decline_root_cause", "is_retryable",
     }
+    # Root-cause analysis is promoted to its own block, not left implicit.
+    assert record["root_cause_analysis"]["decline_root_cause"] == "INSUFFICIENT_BALANCE"
+    assert record["recovery_status"]
+    assert "scheduled" in record["retry_sequencing"]
     assert record["input"]["amount"] == "49.00", "Decimal must not go through float"
 
 
@@ -129,8 +134,11 @@ def test_record_pins_the_thresholds_in_force_at_decision_time(log_path: Path) ->
     }
     assert config["rules_in_order"] == [
         "unknown_decline_quarantine", "hard_decline_terminal",
-        "contact_fatigue_exhausted", "high_value_aged_receivable",
+        "promise_to_pay_outstanding", "contact_fatigue_exhausted",
+        "high_value_aged_receivable",
     ]
+    assert config["retry_sequencer"]["salary_days"] == [1, 15]
+    assert config["retry_sequencer"]["retry_hour_utc"] == 9
 
 
 def test_ingest_failures_are_logged_so_rows_are_never_silently_dropped(log_path: Path) -> None:

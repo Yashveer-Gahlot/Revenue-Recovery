@@ -42,6 +42,7 @@ import os
 import sys
 import time
 from collections import Counter
+from datetime import datetime, timezone
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -96,6 +97,7 @@ class BatchReport:
 
     run_id: str
     audit_path: Path
+    as_of: Optional[datetime] = None
     total_rows: int = 0
     processed: int = 0
     ingest_failures: int = 0
@@ -105,6 +107,9 @@ class BatchReport:
     by_action: Counter = field(default_factory=Counter)
     by_confidence: Counter = field(default_factory=Counter)
     by_rule: Counter = field(default_factory=Counter)
+    by_root_cause: Counter = field(default_factory=Counter)
+    by_status: Counter = field(default_factory=Counter)
+    by_retry_strategy: Counter = field(default_factory=Counter)
     escalations: int = 0
     llm_calls: int = 0
     llm_latency_ms_total: float = 0.0
@@ -124,6 +129,10 @@ class BatchReport:
             "by_action": dict(self.by_action),
             "by_confidence": dict(self.by_confidence),
             "by_policy_rule": dict(self.by_rule),
+            "by_decline_root_cause": dict(self.by_root_cause),
+            "by_recovery_status": dict(self.by_status),
+            "by_retry_strategy": dict(self.by_retry_strategy),
+            "as_of": self.as_of.isoformat() if self.as_of else None,
             "escalations": self.escalations,
             "llm_calls": self.llm_calls,
             "tokens": {"input": self.input_tokens, "output": self.output_tokens},
@@ -135,6 +144,11 @@ class BatchReport:
         self.by_action[outcome.decision.action_taken.value] += 1
         if outcome.rule_name:
             self.by_rule[outcome.rule_name] += 1
+        self.by_root_cause[outcome.transaction.decline_root_cause.value] += 1
+        if outcome.decision.status:
+            self.by_status[outcome.decision.status.value] += 1
+        if outcome.decision.retry_schedule:
+            self.by_retry_strategy[outcome.decision.retry_schedule.strategy.value] += 1
         if outcome.decision.escalated_to_human:
             self.escalations += 1
         envelope = outcome.envelope
@@ -167,9 +181,16 @@ def run_batch(
     progress_every: int = 0,
     lenient: bool = False,
     on_event: Optional[Callable[[BatchEvent], None]] = None,
+    as_of: Optional[datetime] = None,
 ) -> BatchReport:
     """Adjudicate every row, auditing each one exactly once."""
-    report = BatchReport(run_id=audit.run_id, audit_path=audit.path, total_rows=len(rows))
+    # One reference instant for the whole batch: a long run must not judge its
+    # first and last rows against different days, or the promise-to-pay and
+    # retry windows would drift mid-batch.
+    as_of = (as_of or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    report = BatchReport(
+        run_id=audit.run_id, audit_path=audit.path, total_rows=len(rows), as_of=as_of
+    )
     started = time.perf_counter()
 
     # Validate up front so a malformed row is recorded as an ingest failure
@@ -218,7 +239,7 @@ def run_batch(
     try:
         with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
             futures: dict[Future[AgentOutcome], tuple[int, FailedTransaction]] = {
-                pool.submit(agent.adjudicate, txn): (row_number, txn)
+                pool.submit(agent.adjudicate, txn, as_of): (row_number, txn)
                 for row_number, txn in transactions
             }
             try:
@@ -300,6 +321,18 @@ def format_report(report: BatchReport, chain: Any | None) -> str:
         lines += ["", "  Confidence (discretionary rows)"]
         for level, count in report.by_confidence.most_common():
             lines.append(f"    {level:<16} {count:>4}")
+    if report.by_root_cause:
+        lines += ["", "  Decline root cause"]
+        for cause, count in report.by_root_cause.most_common():
+            lines.append(f"    {cause:<28} {count:>4}  {_bar(count, total)} {count / total:>4.0%}")
+    if report.by_retry_strategy:
+        lines += ["", "  Mandate retry windows"]
+        for strategy, count in report.by_retry_strategy.most_common():
+            lines.append(f"    {strategy:<28} {count:>4}")
+    if report.by_status:
+        lines += ["", "  Recovery status"]
+        for status, count in report.by_status.most_common():
+            lines.append(f"    {status:<28} {count:>4}")
     if report.by_rule:
         lines += ["", "  Policy rules fired"]
         for rule, count in report.by_rule.most_common():
