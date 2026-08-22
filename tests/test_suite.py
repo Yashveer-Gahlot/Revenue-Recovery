@@ -684,3 +684,89 @@ class TestBatchSurvivesFailure:
             assert record["llm"]["error"], "the failure cause must be recorded"
             assert record["confidence_rationale"].startswith("NONE (degraded)")
             assert record["input"]["amount"] == "49.00", "the row is fully re-runnable"
+
+
+# ===========================================================================
+# 4. Demo badge classification
+# ===========================================================================
+
+from batch_runner import BatchEvent  # noqa: E402
+from demo import BLOCKED, ESCALATED, FAILED, RECOVERED, DemoRun, classify  # noqa: E402
+
+
+def _event(outcome) -> BatchEvent:
+    return BatchEvent(kind="decision", row_number=1, outcome=outcome, transaction_id=outcome.transaction.id)
+
+
+class TestDemoBadges:
+    """Every row must get exactly one badge, and the precedence must hold."""
+
+    def test_ingest_failure_is_an_exception(self) -> None:
+        event = BatchEvent(kind="ingest_failure", row_number=1, error="bad amount")
+        assert classify(event) is FAILED
+
+    def test_policy_stop_is_blocked(self) -> None:
+        outcome, _ = adjudicate(txn(contact_attempts=5))
+        assert outcome.decision.action_taken is RecoveryAction.HALT_AND_CHURN
+        assert classify(_event(outcome)) is BLOCKED
+
+    def test_hard_decline_is_blocked_not_escalated(self) -> None:
+        outcome, _ = adjudicate(txn(decline_code=DeclineCode.STOLEN_CARD))
+        assert classify(_event(outcome)) is BLOCKED
+
+    def test_sales_escalation_is_escalated(self) -> None:
+        outcome, _ = adjudicate(txn(days_overdue=30, customer_ltv=Decimal("900.00")))
+        assert classify(_event(outcome)) is ESCALATED
+
+    def test_unknown_code_quarantine_is_escalated(self) -> None:
+        transaction = FailedTransaction.from_raw(
+            {
+                "id": "txn_qa0000000007", "amount": "49.00", "decline_code": "novel_code",
+                "days_overdue": "3", "contact_attempts": "0", "customer_ltv": "250.00",
+            }
+        )
+        assert classify(_event(adjudicate(transaction)[0])) is ESCALATED
+
+    def test_model_decision_is_recovered(self) -> None:
+        outcome, _ = adjudicate(txn())
+        assert outcome.source is DecisionSource.LLM
+        assert classify(_event(outcome)) is RECOVERED
+
+    def test_a_degraded_row_is_an_exception_not_an_escalation(self) -> None:
+        """Precedence: it reached a human because the system failed."""
+        agent = RecoveryAgent(
+            decision_client=AnthropicDecisionClient(client=RaisingSDK(RuntimeError("down")))
+        )
+        outcome = agent.adjudicate(txn())
+        assert outcome.decision.escalated_to_human is True, "would match ESCALATED on its own"
+        assert classify(_event(outcome)) is FAILED
+
+    def test_every_badge_is_reachable_from_the_stress_corpus(self, tmp_path: Path) -> None:
+        """The demo's four states are all exercised by the shipped corpus."""
+        csv_path = _write_stress_csv(tmp_path / "stress.csv")
+        state = DemoRun(total_rows=25)
+        agent = RecoveryAgent(decision_client=StubDecisionClient())
+        with AuditLogger(tmp_path / "demo.jsonl", fsync=False) as audit:
+            run_batch(
+                list(iter_rows(csv_path)), agent, audit, workers=2, lenient=True,
+                on_event=state.record,
+            )
+        assert set(state.counts) == {RECOVERED, BLOCKED, ESCALATED, FAILED}
+        assert sum(state.counts.values()) == 25
+
+    def test_counts_and_at_risk_track_the_batch(self, tmp_path: Path) -> None:
+        csv_path = tmp_path / "in.csv"
+        with csv_path.open("w", newline="", encoding="utf-8") as handle:
+            writer = csv.writer(handle)
+            writer.writerow(FIELDNAMES)
+            for i in range(4):
+                writer.writerow([f"txn_demo{i:08d}", "25.00", "insufficient_funds", "3", "1", "250.00"])
+
+        state = DemoRun(total_rows=4)
+        agent = RecoveryAgent(decision_client=StubDecisionClient())
+        with AuditLogger(tmp_path / "demo.jsonl", fsync=False) as audit:
+            run_batch(list(iter_rows(csv_path)), agent, audit, workers=1, on_event=state.record)
+
+        assert sum(state.counts.values()) == 4
+        assert state.at_risk == Decimal("100.00")
+        assert len(state.rows) == 4

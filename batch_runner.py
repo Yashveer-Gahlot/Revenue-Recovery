@@ -45,7 +45,7 @@ from collections import Counter
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Iterator, Optional, Sequence
+from typing import Any, Callable, Iterator, Optional, Sequence
 
 from pydantic import ValidationError
 
@@ -67,7 +67,23 @@ DEFAULT_INPUT = Path("data") / "failed_payments.csv"
 DEFAULT_AUDIT_LOG = Path("audit") / "recovery_audit.jsonl"
 DEFAULT_WORKERS = 8
 
-__all__ = ["BatchReport", "iter_rows", "run_batch"]
+__all__ = ["BatchEvent", "BatchReport", "iter_rows", "run_batch"]
+
+
+@dataclass(frozen=True)
+class BatchEvent:
+    """Emitted once per input row, immediately after it is durably audited.
+
+    Exists so a live UI can follow the real pipeline instead of reimplementing
+    it. The event fires *after* the audit write, so anything a caller renders
+    from it is already on disk.
+    """
+
+    kind: str  # "decision" | "ingest_failure"
+    row_number: int
+    outcome: Optional[AgentOutcome] = None
+    transaction_id: Optional[str] = None
+    error: Optional[str] = None
 
 
 class AuditWriteError(RuntimeError):
@@ -150,6 +166,7 @@ def run_batch(
     workers: int = DEFAULT_WORKERS,
     progress_every: int = 0,
     lenient: bool = False,
+    on_event: Optional[Callable[[BatchEvent], None]] = None,
 ) -> BatchReport:
     """Adjudicate every row, auditing each one exactly once."""
     report = BatchReport(run_id=audit.run_id, audit_path=audit.path, total_rows=len(rows))
@@ -169,10 +186,28 @@ def run_batch(
             )
             logger.warning("row %d failed validation: %s", row_number, errors)
             _audit_or_die(audit, lambda: audit.log_ingest_failure(row_number, raw, errors))
+            if on_event is not None:
+                on_event(
+                    BatchEvent(
+                        kind="ingest_failure",
+                        row_number=row_number,
+                        transaction_id=raw.get("id") or None,
+                        error=errors,
+                    )
+                )
 
     def _log(outcome: AgentOutcome, row_number: int) -> None:
         _audit_or_die(audit, lambda: audit.log(outcome, row_number=row_number))
         report.record(outcome)
+        if on_event is not None:
+            on_event(
+                BatchEvent(
+                    kind="decision",
+                    row_number=row_number,
+                    outcome=outcome,
+                    transaction_id=outcome.transaction.id,
+                )
+            )
         if progress_every and report.processed % progress_every == 0:
             print(
                 f"  ... {report.processed}/{len(transactions)} adjudicated",
