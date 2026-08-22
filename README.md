@@ -454,3 +454,6 @@ row is never adjudicated. Lenient is the better default in production — the
 row's money enters revenue-at-risk instead of vanishing into an exception queue,
 with the same human-review outcome — but it stays opt-in so the choice is
 explicit.
+
+
+
