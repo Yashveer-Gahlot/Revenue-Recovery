@@ -252,12 +252,13 @@ def test_schema_makes_policy_owned_actions_unrepresentable(forbidden: str) -> No
         )
 
 
-def test_llm_outage_degrades_to_reversible_action() -> None:
+def test_llm_outage_degrades_to_manual_review() -> None:
+    """A row with no judgement applied stops for a human, it is not guessed at."""
     outcome = RecoveryAgent(decision_client=ExplodingClient()).adjudicate(txn())
     assert outcome.source is DecisionSource.FALLBACK
-    assert outcome.decision.action_taken is RecoveryAction.DELAY_RETRY
+    assert outcome.decision.action_taken is RecoveryAction.HALT_FOR_MANUAL_REVIEW
     assert "simulated outage" in outcome.decision.rationale
-    assert outcome.decision.escalated_to_human is False
+    assert outcome.decision.escalated_to_human is True
 
 
 def test_policy_only_queue_never_builds_an_api_client(monkeypatch) -> None:
@@ -304,7 +305,8 @@ def test_execute_simulates_each_action(action: RecoveryAction) -> None:
         transaction_id=transaction.id,
         action_taken=action,
         rationale="exercising the mocked executor for this action",
-        escalated_to_human=action is RecoveryAction.ESCALATE_TO_SALES,
+        escalated_to_human=action
+        in {RecoveryAction.ESCALATE_TO_SALES, RecoveryAction.HALT_FOR_MANUAL_REVIEW},
     )
     result = execute(decision, transaction)
     assert result.status == "simulated"

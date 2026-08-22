@@ -1,0 +1,26 @@
+id,amount,decline_code,days_overdue,contact_attempts,customer_ltv
+txn_stress000001,0.00,insufficient_funds,3,0,250.00
+txn_stress000002,-50.00,insufficient_funds,3,0,250.00
+txn_stress000003,NaN,insufficient_funds,3,0,250.00
+txn_stress000004,Infinity,do_not_honor,3,0,250.00
+txn_stress000005,1E999,processing_error,2,0,250.00
+txn_stress000006,$49.00,insufficient_funds,4,1,300.00
+txn_stress000007,"1,299.00",do_not_honor,6,1,4000.00
+txn_stress000008,,insufficient_funds,3,0,250.00
+txn_stress000009,49.00,insufficient_funds,3,0,
+txn_stress000010,49.00,insufficient_funds,20,0,NaN
+txn_stress000011,49.00,,3,0,250.00
+,49.00,insufficient_funds,3,0,250.00
+,,,,,
+txn_stress000014,49.00,insufficient_funds,3.7,0,250.00
+txn_stress000015,89.00,fraud_suspected_v2,5,1,1200.00
+txn_stress000016,149.00,bank_maintenance,2,0,800.00
+txn_stress000017,2499.00,regulatory_hold,30,0,60000.00
+txn_stress000018,49.00,INSUFFICIENT_FUNDS,3,0,250.00
+txn_stress000019,39.00,card_expired,12,1,450.00
+txn_stress000020,59.00,account_closed,9,2,700.00
+txn_stress000021,499.00,insufficient_funds,21,1,100000.00
+txn_stress000022,79.00,do_not_honor,365,2,900.00
+txn_stress000023,19.00,insufficient_funds,99999,999,150.00
+txn_stress000024,100000.00,do_not_honor,1,0,0.01
+=cmd|' /C calc'!A0,49.00,insufficient_funds,3,0,250.00

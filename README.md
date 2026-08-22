@@ -14,10 +14,12 @@ human should own.
 | `audit.py` | Append-only, hash-chained JSONL audit trail. |
 | `batch_runner.py` | Concurrent batch driver over the CSV, auditing every row. |
 | `evaluator.py` | ROI dashboard rendered from the audit log with `rich`. |
+| `generate_stress_data.py` | 25-row adversarial corpus + expected-disposition manifest. |
 | `tests/test_agent.py` | Guardrail, precedence, boundary, and execution tests. |
 | `tests/test_audit.py` | Record completeness, `confidence_rationale`, tamper evidence. |
 | `tests/test_batch_runner.py` | Row accounting, outage resilience, fail-closed auditing. |
 | `tests/test_evaluator.py` | Metric arithmetic and the honesty constraints. |
+| `tests/test_suite.py` | Guardrails, adversarial corpus conformance, resilience. |
 | `data/failed_payments.csv` | Generated fixture: 100 failed transactions, 70% soft / 30% hard. |
 
 ### `models.py`
@@ -246,3 +248,76 @@ The hash chain is verified before any figure is printed. A broken chain renders
 a full-width banner (*"These figures are derived from a log that cannot be
 trusted. Do not report them."*) and exits non-zero, because a report is only as
 trustworthy as the log beneath it.
+
+## QA suite
+
+```bash
+python3 generate_stress_data.py            # writes data/stress_test.csv + manifest
+python3 -m pytest tests/ -q                # 277 tests
+python3 -m pytest tests/test_suite.py -q   # guardrails, corpus, resilience only
+python3 batch_runner.py --input data/stress_test.csv --lenient --offline
+```
+
+### Guardrail invariants
+
+The suite asserts the properties that must hold on *every* input, not just
+representative cases: no hard decline in the taxonomy can produce a retry
+action or reach the model (asserted with a spy client that records calls); the
+fatigue ceiling fires at exactly `>= 3` with the whole 0–5 curve pinned so an
+off-by-one anywhere fails; and escalation requires both inequalities to be
+strict on both axes.
+
+### Unknown decline codes
+
+Processors add codes without notice and disagree on spelling. Three changes
+came out of the QA pass:
+
+* **`DeclineType.UNKNOWN`** — a code absent from the taxonomy is neither soft
+  nor hard. Guessing soft retries a possibly stolen card; guessing hard tells a
+  customer with a good card that it is dead. It routes to a human.
+* **`unknown_decline_quarantine`** runs *first* in the rule order and returns
+  `halt_for_manual_review`. An unclassifiable code must not be routed by any
+  rule that assumes it knows whether the credential is alive.
+* **`DECLINE_CODE_ALIASES`** resolves other processors' spellings
+  (`card_expired` → `expired_card`, `account_closed` → `invalid_account`,
+  `do_not_honour` → `do_not_honor`) so a known code in disguise is normalised
+  rather than quarantined.
+
+`FailedTransaction.from_raw()` applies this leniently and preserves the
+gateway's original string in `raw_decline_code`; `batch_runner --lenient`
+enables it. Strict construction still rejects unknown codes outright, so the
+choice is explicit rather than silently permissive.
+
+### Adversarial corpus
+
+`data/stress_test.csv` is 25 hostile rows across four categories — malformed
+amounts (`$0.00`, `-$50.00`, `NaN`, `Infinity`, `1E999`, `$49.00`, `1,299.00`),
+missing fields, unknown/novel codes, and extreme-but-valid outliers. Each
+declares an expected disposition in `stress_test.manifest.json`, and the suite
+asserts every row against it in both ingestion modes:
+
+| Disposition | Rows | Meaning |
+| --- | --- | --- |
+| `rejected` | 15 | Must fail validation and be logged as `ingest_failure` |
+| `quarantined` | 4 | Parses under `--lenient`, then halts for manual review |
+| `normalised` | 3 | Code is a known one in disguise; resolved, then adjudicated |
+| `adjudicated` | 3 | Hostile but valid — must be processed, not dropped |
+
+A corpus that only proves "it didn't crash" proves very little. The strongest
+assertion is that no row dispositioned `rejected` or `quarantined` ever
+produces a retry action.
+
+### Resilience
+
+Real Anthropic SDK exception instances — `APITimeoutError`, `RateLimitError`,
+`InternalServerError`, `APIConnectionError`, `AuthenticationError`,
+`NotFoundError` — plus unexpected client bugs are driven through the live code
+path. Every one degrades to **`HALT_FOR_MANUAL_REVIEW`**, the safe deterministic
+default, with the failure cause recorded and the batch completing.
+
+`halt_for_manual_review` replaced `delay_retry` as the fallback because a
+degraded row has had *no* judgement applied to it. Guessing an action — even a
+mild one — would put an unreviewed decision into the same audit trail as
+reviewed ones. Stopping and handing the row to a person keeps that distinction
+visible and costs only latency. The suite also asserts the safe default never
+retries, discounts, or churns, and that it has a registered executor.

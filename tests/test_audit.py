@@ -86,7 +86,7 @@ def test_record_carries_every_required_section(log_path: Path) -> None:
     assert record["logged_at"].endswith("Z"), "timestamps must be UTC"
     # Input data, verbatim and complete.
     assert set(record["input"]) == {
-        "id", "amount", "decline_code", "days_overdue",
+        "id", "amount", "decline_code", "raw_decline_code", "days_overdue",
         "contact_attempts", "customer_ltv", "decline_type", "is_retryable",
     }
     assert record["input"]["amount"] == "49.00", "Decimal must not go through float"
@@ -128,7 +128,8 @@ def test_record_pins_the_thresholds_in_force_at_decision_time(log_path: Path) ->
         "max_contact_attempts": 3, "aging_days": 14, "high_value_ltv": "500",
     }
     assert config["rules_in_order"] == [
-        "hard_decline_terminal", "contact_fatigue_exhausted", "high_value_aged_receivable",
+        "unknown_decline_quarantine", "hard_decline_terminal",
+        "contact_fatigue_exhausted", "high_value_aged_receivable",
     ]
 
 

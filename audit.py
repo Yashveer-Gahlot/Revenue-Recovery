@@ -118,6 +118,19 @@ def build_confidence_rationale(outcome: AgentOutcome) -> str:
                 f"days_overdue={txn.days_overdue} exceeded {days} AND "
                 f"customer_ltv={txn.customer_ltv} exceeded {ltv}"
             )
+        elif rule == "unknown_decline_quarantine":
+            basis = (
+                f"the gateway sent decline code "
+                f"{txn.raw_decline_code or txn.decline_code.value!r}, which is not "
+                f"in the taxonomy, so its recoverability is unknown and cannot be "
+                f"inferred"
+            )
+        elif rule == "unknown_decline_guard":
+            basis = (
+                "a configured rule set failed to stop an unclassifiable decline, "
+                "and the agent's backstop prevented the model from being asked to "
+                "guess at it"
+            )
         elif rule == "hard_decline_guard":
             basis = (
                 f"a configured rule set failed to stop a "

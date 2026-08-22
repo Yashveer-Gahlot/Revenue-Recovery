@@ -149,6 +149,7 @@ def run_batch(
     audit: AuditLogger,
     workers: int = DEFAULT_WORKERS,
     progress_every: int = 0,
+    lenient: bool = False,
 ) -> BatchReport:
     """Adjudicate every row, auditing each one exactly once."""
     report = BatchReport(run_id=audit.run_id, audit_path=audit.path, total_rows=len(rows))
@@ -156,10 +157,11 @@ def run_batch(
 
     # Validate up front so a malformed row is recorded as an ingest failure
     # rather than exploding inside a worker thread.
+    build = FailedTransaction.from_raw if lenient else (lambda r: FailedTransaction(**r))
     transactions: list[tuple[int, FailedTransaction]] = []
     for row_number, raw in rows:
         try:
-            transactions.append((row_number, FailedTransaction(**raw)))
+            transactions.append((row_number, build(raw)))
         except ValidationError as exc:
             report.ingest_failures += 1
             errors = "; ".join(
@@ -326,6 +328,15 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--sample-per-source", action="store_true",
         help="Pretty-print one audit record per decision tier.",
     )
+    parser.add_argument(
+        "--lenient", action="store_true",
+        help=(
+            "Normalise decline codes on ingest (case, whitespace, known gateway "
+            "synonyms) and quarantine unrecognised ones as unknown_decline, which "
+            "the policy engine halts for manual review. Without this an unknown "
+            "code is an ingest failure and the row is never adjudicated."
+        ),
+    )
     parser.add_argument("--no-verify", action="store_true", help="Skip the hash-chain check.")
     parser.add_argument("--no-fsync", action="store_true", help="Skip fsync (faster, not durable).")
     parser.add_argument("--verbose", "-v", action="store_true", help="Log warnings and progress.")
@@ -368,6 +379,7 @@ def main(argv: list[str] | None = None) -> int:
                 audit,
                 workers=args.workers,
                 progress_every=25 if args.verbose else 0,
+                lenient=args.lenient,
             )
     except AuditWriteError as exc:
         print(f"\nFATAL: {exc}", file=sys.stderr)

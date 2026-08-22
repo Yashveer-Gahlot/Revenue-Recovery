@@ -145,6 +145,23 @@ class PolicyVerdict:
         return self.decision is not None
 
 
+def _rule_unknown_decline() -> PolicyRule:
+    return PolicyRule(
+        name="unknown_decline_quarantine",
+        action=RecoveryAction.HALT_FOR_MANUAL_REVIEW,
+        escalated_to_human=True,
+        matches=lambda txn, _: txn.decline_type is DeclineType.UNKNOWN,
+        explain=lambda txn, _: (
+            f"Gateway sent decline code "
+            f"{txn.raw_decline_code or txn.decline_code.value!r}, which is not in "
+            f"the taxonomy. Guessing its class either retries a possibly dead or "
+            f"fraudulent credential or tells a customer with a good card that it "
+            f"is dead, so the row stops for a human. "
+            f"${txn.amount:,.2f} charge, ${txn.customer_ltv:,.2f} LTV."
+        ),
+    )
+
+
 def _rule_hard_decline() -> PolicyRule:
     return PolicyRule(
         name="hard_decline_terminal",
@@ -199,6 +216,10 @@ class PolicyEngine:
     Rules are evaluated **in order and the first match wins**. The default
     order is:
 
+    0. ``unknown_decline_quarantine`` -- a code absent from the taxonomy
+       returns ``halt_for_manual_review``. It runs first because an
+       unclassifiable code must not be routed by any rule that assumes it knows
+       whether the credential is alive.
     1. ``hard_decline_terminal`` -- any hard decline returns
        ``email_for_new_card`` and bypasses the model.
     2. ``contact_fatigue_exhausted`` -- ``contact_attempts >= 3`` returns
@@ -227,7 +248,12 @@ class PolicyEngine:
         self.rules: tuple[PolicyRule, ...] = tuple(
             rules
             if rules is not None
-            else (_rule_hard_decline(), _rule_contact_fatigue(), _rule_high_value_aged())
+            else (
+                _rule_unknown_decline(),
+                _rule_hard_decline(),
+                _rule_contact_fatigue(),
+                _rule_high_value_aged(),
+            )
         )
 
     def snapshot(self) -> dict[str, object]:
@@ -411,7 +437,14 @@ class AnthropicDecisionClient:
         except anthropic.APIStatusError as exc:
             raise LLMDecisionError(f"API error {exc.status_code}: {exc}") from exc
         except anthropic.APIConnectionError as exc:
+            # APITimeoutError subclasses this, so timeouts land here too.
             raise LLMDecisionError(f"connection error: {exc}") from exc
+        except Exception as exc:  # noqa: BLE001 - nothing may escape unwrapped
+            # A malformed response that fails schema validation surfaces here.
+            # The caller's contract is "raises LLMDecisionError or returns a
+            # valid envelope"; letting anything else through would make the
+            # degraded path depend on the SDK's internal exception taxonomy.
+            raise LLMDecisionError(f"{type(exc).__name__}: {exc}") from exc
 
         latency_ms = (time.perf_counter() - started) * 1000
 
@@ -534,7 +567,7 @@ class RecoveryAgent:
         self,
         policy: PolicyEngine | None = None,
         decision_client: DecisionClient | None = None,
-        fallback_action: RecoveryAction = RecoveryAction.DELAY_RETRY,
+        fallback_action: RecoveryAction = RecoveryAction.HALT_FOR_MANUAL_REVIEW,
     ) -> None:
         self.policy = policy or PolicyEngine()
         self._decision_client = decision_client
@@ -572,26 +605,36 @@ class RecoveryAgent:
         # Defence in depth: the default rules make this unreachable, but a
         # custom rule set must never leak a dead credential to the model.
         if transaction.decline_type is not DeclineType.SOFT:
+            hard = transaction.decline_type is DeclineType.HARD
             logger.warning(
-                "custom policy let a %s decline reach the LLM tier; forcing "
-                "email_for_new_card for %s",
+                "custom policy let a %s decline reach the LLM tier; forcing %s for %s",
                 transaction.decline_type.value,
+                "email_for_new_card" if hard else "halt_for_manual_review",
                 transaction.id,
             )
             return AgentOutcome(
                 transaction=transaction,
                 decision=RecoveryDecision(
                     transaction_id=transaction.id,
-                    action_taken=RecoveryAction.EMAIL_FOR_NEW_CARD,
+                    action_taken=(
+                        RecoveryAction.EMAIL_FOR_NEW_CARD
+                        if hard
+                        else RecoveryAction.HALT_FOR_MANUAL_REVIEW
+                    ),
                     rationale=(
                         "[guard] Hard decline reached the discretionary tier; "
                         "retrying a permanently dead credential is never valid, "
                         "so a new payment method was requested instead."
+                        if hard
+                        else "[guard] Unclassifiable decline reached the "
+                        "discretionary tier; the model must not be asked to guess "
+                        "at a code the taxonomy does not define, so the row stops "
+                        "for a human."
                     ),
-                    escalated_to_human=False,
+                    escalated_to_human=not hard,
                 ),
                 source=DecisionSource.POLICY,
-                rule_name="hard_decline_guard",
+                rule_name="hard_decline_guard" if hard else "unknown_decline_guard",
                 policy_snapshot=snapshot,
             )
 
@@ -633,12 +676,18 @@ class RecoveryAgent:
         reason: str,
         snapshot: Mapping[str, object] | None = None,
     ) -> AgentOutcome:
-        """Degrade to the safest reversible action rather than dropping the row.
+        """Degrade to a safe deterministic action rather than dropping the row.
 
-        ``delay_retry`` is chosen because doing nothing yet costs nothing and
-        loses no optionality: the row can be re-adjudicated on the next sweep
-        once the model tier recovers.
+        ``halt_for_manual_review`` is the default because a degraded row has had
+        *no* judgement applied to it. Guessing an action -- even a mild one --
+        would put an unreviewed decision into the same audit trail as reviewed
+        ones. Stopping and handing the row to a person keeps the distinction
+        visible and costs only latency.
         """
+        escalated = self._fallback_action in {
+            RecoveryAction.ESCALATE_TO_SALES,
+            RecoveryAction.HALT_FOR_MANUAL_REVIEW,
+        }
         return AgentOutcome(
             transaction=transaction,
             decision=RecoveryDecision(
@@ -646,10 +695,11 @@ class RecoveryAgent:
                 action_taken=self._fallback_action,
                 rationale=(
                     f"[fallback] Discretionary tier unavailable ({reason}). "
-                    f"Defaulting to {self._fallback_action.value}, the reversible "
-                    "option, so the transaction can be re-adjudicated later."
+                    f"Defaulting to {self._fallback_action.value}: no judgement was "
+                    "applied to this transaction, so it stops here rather than "
+                    "entering the audit trail as if it had been decided."
                 ),
-                escalated_to_human=False,
+                escalated_to_human=escalated,
             ),
             source=DecisionSource.FALLBACK,
             error=reason,
@@ -705,6 +755,16 @@ def _mock_escalate_to_sales(txn: FailedTransaction, decision: RecoveryDecision) 
     )
 
 
+def _mock_halt_for_manual_review(txn: FailedTransaction, decision: RecoveryDecision) -> str:
+    """MOCK: freeze automated recovery and queue the row for a human."""
+    return (
+        f"suspended automated recovery for {txn.id} and queued it for manual "
+        f"review: ${txn.amount:,.2f} charge, decline "
+        f"{txn.raw_decline_code or txn.decline_code.value}, "
+        f"${txn.customer_ltv:,.2f} LTV"
+    )
+
+
 def _mock_silent_retry(txn: FailedTransaction, decision: RecoveryDecision) -> str:
     """MOCK: re-present the charge immediately, no customer contact."""
     return (
@@ -738,6 +798,7 @@ EXECUTORS: Mapping[RecoveryAction, Callable[[FailedTransaction, RecoveryDecision
     RecoveryAction.EMAIL_FOR_NEW_CARD: _mock_email_for_new_card,
     RecoveryAction.HALT_AND_CHURN: _mock_halt_and_churn,
     RecoveryAction.ESCALATE_TO_SALES: _mock_escalate_to_sales,
+    RecoveryAction.HALT_FOR_MANUAL_REVIEW: _mock_halt_for_manual_review,
     RecoveryAction.SILENT_RETRY: _mock_silent_retry,
     RecoveryAction.SEND_DISCOUNT: _mock_send_discount,
     RecoveryAction.DELAY_RETRY: _mock_delay_retry,

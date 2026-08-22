@@ -133,7 +133,7 @@ def test_total_api_outage_still_completes_and_audits_every_row(paths) -> None:
 
     assert report.processed == 10
     assert report.by_source["fallback"] == 10
-    assert report.by_action["delay_retry"] == 10
+    assert report.by_action["halt_for_manual_review"] == 10
     logged = decisions(log_path)
     assert all(r["llm"]["invoked"] is False for r in logged)
     assert all("issuer API unreachable" in r["llm"]["error"] for r in logged)

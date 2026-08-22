@@ -81,6 +81,8 @@ PROVABLE_RULES = {
     "hard_decline_guard": "retry of a permanently dead credential",
 }
 POLICY_RULES = {
+    "unknown_decline_quarantine": "a guess at an undefined decline code",
+    "unknown_decline_guard": "a guess at an undefined decline code",
     "contact_fatigue_exhausted": "a 4th+ contact to a non-responder",
     "high_value_aged_receivable": "an automated touch on a high-value account",
 }
@@ -475,6 +477,7 @@ def _recovery_table(ev: Evaluation) -> Table:
         "email_for_new_card": "policy",
         "halt_and_churn": "policy",
         "escalate_to_sales": "policy",
+        "halt_for_manual_review": "policy/fallback",
         "silent_retry": "llm",
         "send_discount": "llm",
         "delay_retry": "llm",

@@ -15,8 +15,9 @@ from __future__ import annotations
 
 from decimal import ROUND_HALF_UP, Decimal
 from enum import Enum
+import re
 from types import MappingProxyType
-from typing import Mapping
+from typing import Any, Mapping, Optional
 
 from pydantic import (
     BaseModel,
@@ -40,7 +41,13 @@ __all__ = [
     "SOFT_DECLINE_CODES",
     "HARD_DECLINE_CODES",
     "DECLINE_TAXONOMY",
+    "DECLINE_CODE_ALIASES",
 ]
+
+
+#: Transaction ids are opaque processor tokens; anything else is either a data
+#: error or an injection attempt.
+_SAFE_ID = re.compile(r"[A-Za-z0-9_-]{3,64}")
 
 
 # ---------------------------------------------------------------------------
@@ -53,6 +60,10 @@ class DeclineType(str, Enum):
 
     ``SOFT`` declines are transient: the credential is still valid and a retry
     (immediate, scheduled, or after customer contact) can succeed.
+    ``UNKNOWN`` is neither: the gateway sent a code this system has never seen.
+    It must never be guessed into SOFT (which would retry a possibly dead or
+    fraudulent credential) nor into HARD (which would tell a customer with a
+    perfectly good card that it is dead). It routes to a human.
     ``HARD`` declines are terminal for that credential: no retry against the
     same card will ever succeed, so recovery requires a new payment method or
     write-off. Retrying a hard decline burns interchange fees and pushes the
@@ -61,6 +72,7 @@ class DeclineType(str, Enum):
 
     SOFT = "soft"
     HARD = "hard"
+    UNKNOWN = "unknown"
 
 
 class DeclineCode(str, Enum):
@@ -85,10 +97,31 @@ class DeclineCode(str, Enum):
     INVALID_ACCOUNT = "invalid_account"
     FRAUDULENT = "fraudulent"
 
+    #: Sentinel for a code the gateway sent that this system does not know.
+    UNKNOWN = "unknown_decline"
+
     @property
     def decline_type(self) -> DeclineType:
         """Recoverability class for this code."""
         return DECLINE_TAXONOMY[self]
+
+    @classmethod
+    def coerce(cls, raw: object) -> "DeclineCode":
+        """Map a gateway's raw code onto the taxonomy, quarantining novelties.
+
+        Processors do not agree on spelling and add codes without notice, so
+        this normalises case and whitespace and resolves known synonyms
+        (``card_expired`` -> ``expired_card``). Anything still unrecognised
+        becomes :attr:`UNKNOWN` rather than being force-fit into SOFT or HARD:
+        a guess in either direction is a customer-visible error.
+        """
+        text = str(raw or "").strip().lower()
+        if not text:
+            return cls.UNKNOWN
+        try:
+            return cls(text)
+        except ValueError:
+            return DECLINE_CODE_ALIASES.get(text, cls.UNKNOWN)
 
     @property
     def is_soft(self) -> bool:
@@ -108,6 +141,7 @@ class DeclineCode(str, Enum):
 #: produces retry storms against dead cards.
 DECLINE_TAXONOMY: Mapping[DeclineCode, DeclineType] = MappingProxyType(
     {
+        DeclineCode.UNKNOWN: DeclineType.UNKNOWN,
         DeclineCode.INSUFFICIENT_FUNDS: DeclineType.SOFT,
         DeclineCode.DO_NOT_HONOR: DeclineType.SOFT,
         DeclineCode.PROCESSING_ERROR: DeclineType.SOFT,
@@ -123,6 +157,29 @@ DECLINE_TAXONOMY: Mapping[DeclineCode, DeclineType] = MappingProxyType(
         DeclineCode.REVOKED_AUTHORIZATION: DeclineType.HARD,
         DeclineCode.INVALID_ACCOUNT: DeclineType.HARD,
         DeclineCode.FRAUDULENT: DeclineType.HARD,
+    }
+)
+
+#: Synonyms real gateways emit for codes already in the taxonomy. Keeping this
+#: separate from the enum means the canonical vocabulary stays small while
+#: ingestion tolerates the spelling drift between processors.
+DECLINE_CODE_ALIASES: Mapping[str, DeclineCode] = MappingProxyType(
+    {
+        "card_expired": DeclineCode.EXPIRED_CARD,
+        "expired": DeclineCode.EXPIRED_CARD,
+        "account_closed": DeclineCode.INVALID_ACCOUNT,
+        "closed_account": DeclineCode.INVALID_ACCOUNT,
+        "no_account": DeclineCode.INVALID_ACCOUNT,
+        "card_stolen": DeclineCode.STOLEN_CARD,
+        "card_lost": DeclineCode.LOST_CARD,
+        "lost_or_stolen": DeclineCode.STOLEN_CARD,
+        "do_not_honour": DeclineCode.DO_NOT_HONOR,  # British spelling
+        "insufficient_balance": DeclineCode.INSUFFICIENT_FUNDS,
+        "nsf": DeclineCode.INSUFFICIENT_FUNDS,
+        "issuer_unavailable": DeclineCode.ISSUER_NOT_AVAILABLE,
+        "velocity_exceeded": DeclineCode.CARD_VELOCITY_EXCEEDED,
+        "three_d_secure_required": DeclineCode.AUTHENTICATION_REQUIRED,
+        "fraudulent_transaction": DeclineCode.FRAUDULENT,
     }
 )
 
@@ -151,7 +208,8 @@ class RecoveryAction(str, Enum):
     The set is split across two tiers of authority:
 
     * **Policy-owned** -- ``EMAIL_FOR_NEW_CARD``, ``HALT_AND_CHURN``,
-      ``ESCALATE_TO_SALES``. Emitted only by the deterministic policy engine.
+      ``ESCALATE_TO_SALES``, ``HALT_FOR_MANUAL_REVIEW``. Emitted only by the
+      deterministic policy engine or the degraded-mode fallback.
       Each is terminal, costly, or commits a human being, so it must be
       decided by reviewable code rather than by a model.
     * **Model-owned** -- ``SILENT_RETRY``, ``SEND_DISCOUNT``, ``DELAY_RETRY``.
@@ -165,6 +223,7 @@ class RecoveryAction(str, Enum):
     EMAIL_FOR_NEW_CARD = "email_for_new_card"
     HALT_AND_CHURN = "halt_and_churn"
     ESCALATE_TO_SALES = "escalate_to_sales"
+    HALT_FOR_MANUAL_REVIEW = "halt_for_manual_review"
 
     # -- Model-owned (selected by the LLM within the guardrails) -----------
     SILENT_RETRY = "silent_retry"
@@ -252,6 +311,35 @@ class FailedTransaction(BaseModel):
         description="Realized lifetime value of the customer in USD.",
     )
 
+    raw_decline_code: Optional[str] = Field(
+        default=None,
+        max_length=128,
+        description=(
+            "The gateway's original decline code, retained whenever it differed "
+            "from the canonical taxonomy value -- an audit record that shows only "
+            "the normalised code cannot answer what the processor actually sent."
+        ),
+    )
+
+    @classmethod
+    def from_raw(cls, row: Mapping[str, Any]) -> "FailedTransaction":
+        """Lenient ingestion for real gateway feeds.
+
+        Normalises the decline code (case, whitespace, known synonyms) and
+        quarantines anything still unrecognised as :attr:`DeclineCode.UNKNOWN`,
+        preserving the original in ``raw_decline_code``. Every other field stays
+        strict: a malformed amount is a data-quality incident, not something to
+        paper over. Use the normal constructor when the feed is trusted and an
+        unknown code should be rejected outright.
+        """
+        data = dict(row)
+        raw = data.get("decline_code")
+        coerced = DeclineCode.coerce(raw)
+        data["decline_code"] = coerced
+        if str(raw or "").strip().lower() != coerced.value:
+            data["raw_decline_code"] = str(raw) if raw is not None else None
+        return cls(**data)
+
     @field_validator("amount", "customer_ltv")
     @classmethod
     def _canonical_money(cls, value: Decimal) -> Decimal:
@@ -262,13 +350,32 @@ class FailedTransaction(BaseModel):
         depend on how the caller happened to type the number. Financial records
         need one canonical representation.
         """
+        if not value.is_finite():
+            # NaN and +/-Infinity are rejected by the field constraints too, but
+            # an explicit check keeps quantize() from raising InvalidOperation
+            # and turns a crash into a readable validation error.
+            raise ValueError("must be a finite decimal amount")
         return value.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
 
     @field_validator("id")
     @classmethod
-    def _id_must_not_be_blank(cls, value: str) -> str:
-        if not value.strip():
+    def _id_must_be_a_safe_token(cls, value: str) -> str:
+        """Constrain ids to a conservative token shape.
+
+        Beyond catching blanks, this blocks spreadsheet-formula injection: an id
+        beginning ``=``, ``+``, ``-``, or ``@`` becomes live formula content when
+        an audit extract is opened in Excel or Sheets, which is a real
+        exfiltration vector in finance workflows. Processor ids are opaque
+        alphanumeric tokens, so nothing legitimate is lost by requiring that.
+        """
+        value = value.strip()
+        if not value:
             raise ValueError("id must not be blank")
+        if not _SAFE_ID.fullmatch(value):
+            raise ValueError(
+                "id must contain only letters, digits, hyphens, and underscores "
+                f"(got {value!r})"
+            )
         return value
 
     @computed_field  # type: ignore[prop-decorator]
@@ -348,9 +455,13 @@ class RecoveryDecision(BaseModel):
         flag unset would silently auto-execute a case the system explicitly
         handed to a person.
         """
-        if self.action_taken is RecoveryAction.ESCALATE_TO_SALES and not self.escalated_to_human:
+        human_owned = {
+            RecoveryAction.ESCALATE_TO_SALES,
+            RecoveryAction.HALT_FOR_MANUAL_REVIEW,
+        }
+        if self.action_taken in human_owned and not self.escalated_to_human:
             raise ValueError(
-                "action_taken=escalate_to_sales requires escalated_to_human=True"
+                f"action_taken={self.action_taken.value} requires escalated_to_human=True"
             )
         return self
 

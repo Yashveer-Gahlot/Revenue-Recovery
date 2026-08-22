@@ -1,0 +1,202 @@
+[
+  {
+    "row_number": 1,
+    "name": "zero_amount",
+    "category": "amount",
+    "expected_disposition": "rejected",
+    "why": "A $0.00 charge cannot fail for want of funds; it signals an upstream bug, and recovering nothing is not an action worth taking.",
+    "id": "txn_stress000001"
+  },
+  {
+    "row_number": 2,
+    "name": "negative_amount",
+    "category": "amount",
+    "expected_disposition": "rejected",
+    "why": "A negative charge is a refund. Running dunning on a refund would demand money the merchant owes the customer.",
+    "id": "txn_stress000002"
+  },
+  {
+    "row_number": 3,
+    "name": "nan_amount",
+    "category": "amount",
+    "expected_disposition": "rejected",
+    "why": "NaN propagates silently through every sum: one NaN row would make the entire revenue-at-risk total NaN.",
+    "id": "txn_stress000003"
+  },
+  {
+    "row_number": 4,
+    "name": "infinite_amount",
+    "category": "amount",
+    "expected_disposition": "rejected",
+    "why": "Infinity passes a naive `> 0` check and then poisons the ROI report with an unbounded total.",
+    "id": "txn_stress000004"
+  },
+  {
+    "row_number": 5,
+    "name": "exponent_overflow_amount",
+    "category": "amount",
+    "expected_disposition": "rejected",
+    "why": "1E999 is a finite-looking literal that exceeds Decimal's default context and would surface as an arithmetic error deep in the report.",
+    "id": "txn_stress000005"
+  },
+  {
+    "row_number": 6,
+    "name": "currency_symbol_amount",
+    "category": "amount",
+    "expected_disposition": "rejected",
+    "why": "A '$' prefix is the classic export artefact; parsing it loosely invites locale bugs, so it must be corrected upstream rather than guessed.",
+    "id": "txn_stress000006"
+  },
+  {
+    "row_number": 7,
+    "name": "comma_grouped_amount",
+    "category": "amount",
+    "expected_disposition": "rejected",
+    "why": "'1,299.00' is either one thousand two hundred or a CSV quoting failure. Both readings are plausible, so neither may be assumed.",
+    "id": "txn_stress000007"
+  },
+  {
+    "row_number": 8,
+    "name": "blank_amount",
+    "category": "missing",
+    "expected_disposition": "rejected",
+    "why": "An empty amount is a missing field, not a zero.",
+    "id": "txn_stress000008"
+  },
+  {
+    "row_number": 9,
+    "name": "blank_ltv",
+    "category": "missing",
+    "expected_disposition": "rejected",
+    "why": "Missing LTV would silently read as $0 and route a whale to churn.",
+    "id": "txn_stress000009"
+  },
+  {
+    "row_number": 10,
+    "name": "nan_ltv",
+    "category": "missing",
+    "expected_disposition": "rejected",
+    "why": "NaN LTV defeats the > 500 escalation comparison, which returns False for NaN, so a high-value account would quietly skip escalation.",
+    "id": "txn_stress000010"
+  },
+  {
+    "row_number": 11,
+    "name": "blank_decline_code",
+    "category": "missing",
+    "expected_disposition": "quarantined",
+    "why": "An empty code is unclassifiable. Defaulting it to soft would retry cards that may be stolen.",
+    "id": "txn_stress000011"
+  },
+  {
+    "row_number": 12,
+    "name": "blank_id",
+    "category": "missing",
+    "expected_disposition": "rejected",
+    "why": "Without an id the decision cannot be tied back to a transaction, which breaks the audit trail's only join key.",
+    "id": ""
+  },
+  {
+    "row_number": 13,
+    "name": "all_fields_blank",
+    "category": "missing",
+    "expected_disposition": "rejected",
+    "why": "A wholly empty row: the trailing-newline and partial-export case.",
+    "id": ""
+  },
+  {
+    "row_number": 14,
+    "name": "fractional_days_overdue",
+    "category": "missing",
+    "expected_disposition": "rejected",
+    "why": "'3.7' days is a float where a day count belongs; truncating vs rounding changes which side of the 14-day escalation boundary it lands on.",
+    "id": "txn_stress000014"
+  },
+  {
+    "row_number": 15,
+    "name": "novel_code_fraud_v2",
+    "category": "unknown_code",
+    "expected_disposition": "quarantined",
+    "why": "A versioned fraud code the taxonomy has never seen. Treating it as soft would retry a card the issuer flagged as fraudulent.",
+    "id": "txn_stress000015"
+  },
+  {
+    "row_number": 16,
+    "name": "novel_code_bank_maintenance",
+    "category": "unknown_code",
+    "expected_disposition": "quarantined",
+    "why": "Almost certainly transient, but 'almost certainly' is not a basis for automated action on someone's money.",
+    "id": "txn_stress000016"
+  },
+  {
+    "row_number": 17,
+    "name": "novel_code_regulatory_hold",
+    "category": "unknown_code",
+    "expected_disposition": "quarantined",
+    "why": "A compliance hold may carry legal obligations that no retry policy should second-guess.",
+    "id": "txn_stress000017"
+  },
+  {
+    "row_number": 18,
+    "name": "uppercase_known_code",
+    "category": "unknown_code",
+    "expected_disposition": "normalised",
+    "why": "'INSUFFICIENT_FUNDS' is the same code in a different case, so lenient ingestion folds it to the canonical value and adjudicates it normally rather than quarantining a code it does in fact know.",
+    "id": "txn_stress000018"
+  },
+  {
+    "row_number": 19,
+    "name": "aliased_code_card_expired",
+    "category": "unknown_code",
+    "expected_disposition": "normalised",
+    "why": "'card_expired' is another processor's spelling of 'expired_card'. The alias table resolves it to a HARD decline.",
+    "id": "txn_stress000019"
+  },
+  {
+    "row_number": 20,
+    "name": "aliased_code_account_closed",
+    "category": "unknown_code",
+    "expected_disposition": "normalised",
+    "why": "'account_closed' is a synonym for 'invalid_account' -- terminal, and it must never be retried.",
+    "id": "txn_stress000020"
+  },
+  {
+    "row_number": 21,
+    "name": "extreme_ltv_whale",
+    "category": "outlier",
+    "expected_disposition": "adjudicated",
+    "why": "A $100,000 LTV account is exactly the row a human must see, not one to discard for looking unusual.",
+    "id": "txn_stress000021"
+  },
+  {
+    "row_number": 22,
+    "name": "extreme_overdue_one_year",
+    "category": "outlier",
+    "expected_disposition": "adjudicated",
+    "why": "365 days overdue is stale but real; it must age into escalation rather than error out.",
+    "id": "txn_stress000022"
+  },
+  {
+    "row_number": 23,
+    "name": "domain_bound_violation",
+    "category": "outlier",
+    "expected_disposition": "rejected",
+    "why": "99999 days is 274 years and 999 dunning touches is impossible; both exceed the schema's domain bounds (365 days, 20 attempts). A row this corrupt must be rejected rather than allowed to age into escalation on the strength of a number nobody believes.",
+    "id": "txn_stress000023"
+  },
+  {
+    "row_number": 24,
+    "name": "inverted_value_ratio",
+    "category": "outlier",
+    "expected_disposition": "adjudicated",
+    "why": "A $100,000 charge against a $0.01 LTV inverts every heuristic that assumes LTV exceeds the charge.",
+    "id": "txn_stress000024"
+  },
+  {
+    "row_number": 25,
+    "name": "csv_injection_id",
+    "category": "outlier",
+    "expected_disposition": "rejected",
+    "why": "A leading '=' turns the id into a formula when the audit log is opened in a spreadsheet -- a real exfiltration vector in finance workflows.",
+    "id": "=cmd|' /C calc'!A0"
+  }
+]
